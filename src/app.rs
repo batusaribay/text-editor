@@ -1,0 +1,1513 @@
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+
+use crate::buffer::{Buffer, Pos};
+use crate::config::{Config, Entry, State};
+use crate::layout::{Layout, LineLayout, wrap};
+use crate::markdown::{MarkdownRenderer, plain};
+use crate::theme::Theme;
+
+const UNDO_LIMIT: usize = 400;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Mode {
+    Plain,
+    Markdown,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PromptKind {
+    Open,
+    SaveAs,
+    Find,
+}
+
+pub struct Prompt {
+    pub kind: PromptKind,
+    pub text: String,
+    pub cursor: usize,
+}
+
+impl Prompt {
+    fn new(kind: PromptKind, text: String) -> Prompt {
+        let cursor = text.chars().count();
+        Prompt { kind, text, cursor }
+    }
+
+    pub fn byte_index(&self, char_idx: usize) -> usize {
+        self.text
+            .char_indices()
+            .nth(char_idx)
+            .map_or(self.text.len(), |(i, _)| i)
+    }
+
+    fn insert(&mut self, ch: char) {
+        let at = self.byte_index(self.cursor);
+        self.text.insert(at, ch);
+        self.cursor += 1;
+    }
+
+    fn backspace(&mut self) {
+        if self.cursor == 0 {
+            return;
+        }
+        let end = self.byte_index(self.cursor);
+        let start = self.byte_index(self.cursor - 1);
+        self.text.replace_range(start..end, "");
+        self.cursor -= 1;
+    }
+
+    fn delete(&mut self) {
+        if self.cursor >= self.text.chars().count() {
+            return;
+        }
+        let start = self.byte_index(self.cursor);
+        let end = self.byte_index(self.cursor + 1);
+        self.text.replace_range(start..end, "");
+    }
+}
+
+struct Snapshot {
+    lines: Vec<Vec<char>>,
+    cursor: Pos,
+    anchor: Option<Pos>,
+}
+
+pub struct App {
+    pub buf: Buffer,
+    pub path: Option<PathBuf>,
+    pub cursor: Pos,
+    pub anchor: Option<Pos>,
+    pub goal: Option<usize>,
+    pub mode: Mode,
+    pub config: Config,
+    pub theme: Theme,
+
+    pub width: u16,
+    pub height: u16,
+    pub text_left: u16,
+    pub text_width: usize,
+    pub text_height: usize,
+    pub gutter: usize,
+    pub top: usize,
+    pub auto_scroll: bool,
+
+    pub layout: Layout,
+    layout_key: Option<(usize, Mode, u64)>,
+    version: u64,
+    revealed: Option<usize>,
+    reveal_backup: Option<LineLayout>,
+
+    undo: Vec<Snapshot>,
+    redo: Vec<Snapshot>,
+    typing: bool,
+
+    pub prompt: Option<Prompt>,
+    pub message: String,
+    pub search: Option<String>,
+    pub modified: bool,
+    pub running: bool,
+    pub quit_confirm: bool,
+    pub path_label: String,
+    pub readonly: bool,
+    pub focus: bool,
+    pub help: bool,
+    pub words: usize,
+    dirty_words: bool,
+    saved_lines: Vec<Vec<char>>,
+    pub caret: Option<(u16, u16)>,
+    pub pending_raw: Option<String>,
+    pub clipboard: String,
+    last_save: Instant,
+    pub state: State,
+}
+
+impl App {
+    pub fn new(
+        path: Option<PathBuf>,
+        initial: Option<String>,
+        start_line: Option<usize>,
+        markdown: Option<bool>,
+        readonly: bool,
+    ) -> io::Result<App> {
+        let config = Config::load();
+        let state = State::load();
+        let mut buf = Buffer::new();
+        let mut mode = if markdown.unwrap_or(false) {
+            Mode::Markdown
+        } else {
+            Mode::Plain
+        };
+        let mut cursor = Pos::default();
+
+        if let Some(text) = initial {
+            buf = Buffer::from_text(&text);
+        } else if let Some(p) = &path {
+            match fs::read(p) {
+                Ok(bytes) => {
+                    let text = String::from_utf8(bytes).map_err(|_| {
+                        io::Error::new(io::ErrorKind::InvalidData, "file is not valid UTF-8")
+                    })?;
+                    buf = Buffer::from_text(&text);
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+            if markdown.is_none() {
+                if let Some(entry) = state.get(p) {
+                    mode = if entry.markdown {
+                        Mode::Markdown
+                    } else {
+                        Mode::Plain
+                    };
+                    cursor = Pos::new(entry.line, entry.col);
+                } else if is_markdown_path(p) {
+                    mode = Mode::Markdown;
+                }
+            }
+        }
+        if let Some(line) = start_line {
+            cursor = Pos::new(line.saturating_sub(1), 0);
+        }
+        cursor = buf.clamp(cursor);
+        let words = buf.word_count();
+        let saved_lines = buf.lines.clone();
+        let path_label = path_label(path.as_deref());
+
+        Ok(App {
+            buf,
+            path,
+            cursor,
+            anchor: None,
+            goal: None,
+            mode,
+            config,
+            theme: Theme::default(),
+            width: 0,
+            height: 0,
+            text_left: 0,
+            text_width: 80,
+            text_height: 1,
+            gutter: 0,
+            top: 0,
+            auto_scroll: true,
+            layout: Layout::default(),
+            layout_key: None,
+            version: 0,
+            revealed: None,
+            reveal_backup: None,
+            undo: Vec::new(),
+            redo: Vec::new(),
+            typing: false,
+            prompt: None,
+            message: String::new(),
+            search: None,
+            modified: false,
+            running: true,
+            quit_confirm: false,
+            path_label,
+            readonly,
+            focus: false,
+            help: false,
+            words,
+            dirty_words: false,
+            saved_lines,
+            caret: None,
+            pending_raw: None,
+            clipboard: String::new(),
+            last_save: Instant::now(),
+            state,
+        })
+    }
+
+    pub fn prepare(&mut self, w: u16, h: u16) {
+        self.width = w;
+        self.height = h;
+        self.text_height = (h as usize).saturating_sub(1).max(1);
+        let digits = if self.config.line_numbers {
+            self.buf.lines.len().to_string().len() + 1
+        } else {
+            0
+        };
+        self.gutter = digits;
+        let avail = (w as usize).saturating_sub(digits).max(1);
+        let tw = if self.focus { 80.min(avail) } else { avail };
+        self.text_width = tw.max(1);
+        self.text_left = (digits + (avail - self.text_width) / 2) as u16;
+
+        self.ensure_layout();
+        self.apply_reveal();
+
+        if self.auto_scroll {
+            let (row, _) = self.layout.row_of(self.cursor.line, self.cursor.col);
+            let flat = self.layout.flat_index(self.cursor.line, row);
+            let margin = if self.text_height > 4 { 1 } else { 0 };
+            if flat < self.top + margin {
+                self.top = flat.saturating_sub(margin);
+            }
+            if flat + margin >= self.top + self.text_height {
+                self.top = (flat + margin + 1).saturating_sub(self.text_height);
+            }
+        }
+        let max_top = self.layout.total.saturating_sub(self.text_height);
+        self.top = self.top.min(max_top);
+    }
+
+    fn ensure_layout(&mut self) {
+        let key = (self.text_width, self.mode, self.version);
+        if self.layout_key == Some(key) {
+            return;
+        }
+        self.rebuild();
+        self.layout_key = Some(key);
+    }
+
+    fn invalidate(&mut self) {
+        self.version = self.version.wrapping_add(1);
+        self.layout_key = None;
+        self.revealed = None;
+        self.reveal_backup = None;
+    }
+
+    /// Show the source of the cursor line, so editing markdown is never
+    /// ambiguous. Only that one line is re-rendered, the rest stay cached.
+    fn apply_reveal(&mut self) {
+        let target = self.cursor.line;
+        if self.revealed == Some(target) {
+            return;
+        }
+        if let Some(old) = self.revealed {
+            if let Some(backup) = self.reveal_backup.take() {
+                if old < self.layout.lines.len() {
+                    self.layout.lines[old] = backup;
+                }
+            }
+        }
+        if target >= self.layout.lines.len() {
+            return;
+        }
+        let glyphs = plain(&self.buf.lines[target], self.config.tab_width);
+        let rows = wrap(&glyphs, self.layout.width);
+        let backup = std::mem::replace(&mut self.layout.lines[target], LineLayout { rows });
+        self.reveal_backup = Some(backup);
+        self.revealed = Some(target);
+        self.layout.recompute();
+    }
+
+    fn rebuild(&mut self) {
+        let theme = self.theme;
+        let width = self.text_width.max(1);
+        let enabled = self.mode == Mode::Markdown;
+        let mut md = MarkdownRenderer::new(&theme, self.config.tab_width, usize::MAX, enabled);
+        let lines = &self.buf.lines;
+        self.layout = Layout::build(lines, width, |i, chars| md.line(i, chars));
+        if self.dirty_words {
+            self.words = self.buf.word_count();
+            self.dirty_words = false;
+        }
+    }
+
+    pub fn selection(&self) -> Option<(Pos, Pos)> {
+        let anchor = self.anchor?;
+        Some(if anchor <= self.cursor {
+            (anchor, self.cursor)
+        } else {
+            (self.cursor, anchor)
+        })
+    }
+
+    fn set_pos(&mut self, pos: Pos, extend: bool) {
+        if extend {
+            if self.anchor.is_none() {
+                self.anchor = Some(self.cursor);
+            }
+        } else {
+            self.anchor = None;
+        }
+        self.cursor = self.buf.clamp(pos);
+        self.typing = false;
+        self.auto_scroll = true;
+    }
+
+    fn snapshot(&mut self) {
+        self.undo.push(Snapshot {
+            lines: self.buf.lines.clone(),
+            cursor: self.cursor,
+            anchor: self.anchor,
+        });
+        if self.undo.len() > UNDO_LIMIT {
+            self.undo.remove(0);
+        }
+        self.redo.clear();
+    }
+
+    /// One snapshot for a single edit action.
+    fn begin_edit(&mut self) {
+        self.snapshot();
+        self.typing = false;
+        self.invalidate();
+    }
+
+    /// A run of typed characters is one undo step, so only the first pick
+    /// character of the run takes a snapshot.
+    fn begin_typing(&mut self) {
+        if !self.typing || self.undo.is_empty() {
+            self.snapshot();
+        }
+        self.typing = true;
+        self.invalidate();
+    }
+
+    /// Recompute the dirty flag against the last saved content, so typing
+    /// something and deleting it again leaves the buffer clean.
+    fn touched(&mut self) {
+        self.dirty_words = true;
+        self.modified = self.buf.lines != self.saved_lines;
+    }
+
+    fn mark_saved(&mut self) {
+        self.saved_lines = self.buf.lines.clone();
+        self.modified = false;
+        self.dirty_words = true;
+    }
+
+    fn refuse_readonly(&mut self) -> bool {
+        if self.readonly {
+            self.message = "read-only".to_string();
+            return true;
+        }
+        false
+    }
+
+    fn delete_selection(&mut self) -> bool {
+        if let Some((a, b)) = self.selection() {
+            self.cursor = self.buf.delete_range(a, b);
+            self.anchor = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn insert_char(&mut self, ch: char) {
+        if self.refuse_readonly() {
+            return;
+        }
+        self.begin_typing();
+        self.delete_selection();
+        self.buf.insert(self.cursor, ch);
+        self.cursor.col += 1;
+        self.touched();
+    }
+
+    pub fn insert_str(&mut self, text: &str) {
+        if self.refuse_readonly() {
+            return;
+        }
+        self.begin_edit();
+        self.delete_selection();
+        for ch in text.chars() {
+            if ch == '\r' {
+                continue;
+            }
+            if ch == '\n' {
+                self.cursor = self.buf.split(self.cursor);
+            } else {
+                self.buf.insert(self.cursor, ch);
+                self.cursor.col += 1;
+            }
+        }
+        self.touched();
+    }
+
+    pub fn newline(&mut self) {
+        if self.refuse_readonly() {
+            return;
+        }
+        self.begin_edit();
+        self.delete_selection();
+        let prefix = if self.mode == Mode::Markdown {
+            list_prefix(&self.buf.lines[self.cursor.line][..self.cursor.col])
+        } else {
+            None
+        };
+        match prefix {
+            Some((text_start, _)) if self.rest_is_blank(text_start) => {
+                self.buf.lines[self.cursor.line].drain(0..text_start);
+                self.cursor.col = 0;
+            }
+            Some((_, next)) => {
+                self.cursor = self.buf.split(self.cursor);
+                for ch in next.chars() {
+                    let col = self.cursor.col;
+                    self.buf.insert(Pos::new(self.cursor.line, col), ch);
+                    self.cursor.col += 1;
+                }
+            }
+            None => {
+                self.cursor = self.buf.split(self.cursor);
+            }
+        }
+        self.touched();
+    }
+
+    fn rest_is_blank(&self, from: usize) -> bool {
+        self.buf.lines[self.cursor.line]
+            .get(from..)
+            .map(|s| s.iter().all(|c| c.is_whitespace()))
+            .unwrap_or(true)
+    }
+
+    pub fn backspace(&mut self) {
+        if self.refuse_readonly() {
+            return;
+        }
+        if self.selection().is_none() && self.cursor.col == 0 && self.cursor.line == 0 {
+            return;
+        }
+        self.begin_edit();
+        if !self.delete_selection() {
+            self.cursor = self.buf.delete_back(self.cursor);
+        }
+        self.touched();
+    }
+
+    pub fn delete_forward(&mut self) {
+        if self.refuse_readonly() {
+            return;
+        }
+        let at_end = self.cursor.col >= self.buf.len(self.cursor.line)
+            && self.cursor.line + 1 >= self.buf.lines.len();
+        if self.selection().is_none() && at_end {
+            return;
+        }
+        self.begin_edit();
+        if !self.delete_selection() {
+            self.cursor = self.buf.delete_forward(self.cursor);
+        }
+        self.touched();
+    }
+
+    fn visual_col(&self) -> usize {
+        self.layout.row_of(self.cursor.line, self.cursor.col).1
+    }
+
+    pub fn tab(&mut self) {
+        if self.refuse_readonly() {
+            return;
+        }
+        let tab = self.config.tab_width;
+        let col = self.visual_col();
+        let n = tab - (col % tab);
+        for _ in 0..n {
+            self.insert_char(' ');
+        }
+    }
+
+    pub fn outdent(&mut self) {
+        if self.refuse_readonly() {
+            return;
+        }
+        let tab = self.config.tab_width;
+        if self.cursor.col == 0 {
+            return;
+        }
+        self.begin_edit();
+        let line = &mut self.buf.lines[self.cursor.line];
+        let mut removed = 0;
+        while removed < tab && self.cursor.col > 0 && line[self.cursor.col - 1] == ' ' {
+            line.remove(self.cursor.col - 1);
+            self.cursor.col -= 1;
+            removed += 1;
+        }
+        self.touched();
+    }
+
+    pub fn undo(&mut self) {
+        if let Some(s) = self.undo.pop() {
+            self.redo.push(Snapshot {
+                lines: self.buf.lines.clone(),
+                cursor: self.cursor,
+                anchor: self.anchor,
+            });
+            self.buf.lines = s.lines;
+            self.cursor = self.buf.clamp(s.cursor);
+            self.anchor = s.anchor;
+            self.typing = false;
+            self.touched();
+            self.invalidate();
+        } else {
+            self.message = "nothing to undo".to_string();
+        }
+    }
+
+    pub fn redo(&mut self) {
+        if let Some(s) = self.redo.pop() {
+            self.undo.push(Snapshot {
+                lines: self.buf.lines.clone(),
+                cursor: self.cursor,
+                anchor: self.anchor,
+            });
+            self.buf.lines = s.lines;
+            self.cursor = self.buf.clamp(s.cursor);
+            self.anchor = s.anchor;
+            self.typing = false;
+            self.touched();
+            self.invalidate();
+        } else {
+            self.message = "nothing to redo".to_string();
+        }
+    }
+
+    // Movement -------------------------------------------------------------
+
+    fn current_flat(&self) -> usize {
+        let (row, _) = self.layout.row_of(self.cursor.line, self.cursor.col);
+        self.layout.flat_index(self.cursor.line, row)
+    }
+
+    fn vertical(&mut self, delta: isize, extend: bool) {
+        let flat = self.current_flat() as isize + delta;
+        if flat < 0 || flat as usize >= self.layout.total {
+            return;
+        }
+        let want = self.goal.unwrap_or_else(|| self.visual_col());
+        let (line, row) = self.layout.locate(flat as usize);
+        let col = self.layout.col_at(line, row, want);
+        self.set_pos(Pos::new(line, col), extend);
+        self.goal = Some(want);
+    }
+
+    fn row_start(&mut self, extend: bool) {
+        let (row, _) = self.layout.row_of(self.cursor.line, self.cursor.col);
+        let col = self.layout.lines[self.cursor.line].rows[row].start;
+        self.set_pos(Pos::new(self.cursor.line, col), extend);
+        self.goal = None;
+    }
+
+    fn row_end(&mut self, extend: bool) {
+        let (row, _) = self.layout.row_of(self.cursor.line, self.cursor.col);
+        let col = self.layout.lines[self.cursor.line].rows[row].trim_end();
+        self.set_pos(Pos::new(self.cursor.line, col), extend);
+        self.goal = None;
+    }
+
+    fn left(&mut self, extend: bool) {
+        let pos = if self.cursor.col == 0 {
+            if self.cursor.line == 0 {
+                self.cursor
+            } else {
+                let line = self.cursor.line - 1;
+                Pos::new(line, self.buf.len(line))
+            }
+        } else {
+            Pos::new(self.cursor.line, self.cursor.col - 1)
+        };
+        self.set_pos(pos, extend);
+        self.goal = None;
+    }
+
+    fn right(&mut self, extend: bool) {
+        let pos = if self.cursor.col >= self.buf.len(self.cursor.line) {
+            if self.cursor.line + 1 >= self.buf.lines.len() {
+                self.cursor
+            } else {
+                Pos::new(self.cursor.line + 1, 0)
+            }
+        } else {
+            Pos::new(self.cursor.line, self.cursor.col + 1)
+        };
+        self.set_pos(pos, extend);
+        self.goal = None;
+    }
+
+    fn paragraph(&mut self, down: bool, extend: bool) {
+        let n = self.buf.lines.len();
+        let blank = |i: usize| self.buf.lines[i].iter().all(|c| c.is_whitespace());
+        let mut line = self.cursor.line;
+        if down {
+            // First line of the next block.
+            while line < n && !blank(line) {
+                line += 1;
+            }
+            while line < n && blank(line) {
+                line += 1;
+            }
+            if line >= n {
+                line = n - 1;
+            }
+        } else {
+            // Start of the current block, then the start of the previous one.
+            while line > 0 && !blank(line - 1) {
+                line -= 1;
+            }
+            if line == self.cursor.line && self.cursor.col == 0 {
+                while line > 0 && blank(line - 1) {
+                    line -= 1;
+                }
+                while line > 0 && !blank(line - 1) {
+                    line -= 1;
+                }
+            }
+        }
+        self.set_pos(Pos::new(line, 0), extend);
+        self.goal = None;
+    }
+
+    fn select_all(&mut self) {
+        self.anchor = Some(Pos::default());
+        self.cursor = self.buf.last_pos();
+        self.auto_scroll = true;
+    }
+
+    // Clipboard ------------------------------------------------------------
+
+    pub fn copy(&mut self) {
+        if let Some((a, b)) = self.selection() {
+            let text = self.buf.slice(a, b);
+            if !text.is_empty() {
+                self.pending_raw = Some(osc52(&text));
+                self.clipboard = text;
+                self.message = "copied".to_string();
+            }
+        } else {
+            self.message = "nothing selected, Ctrl+Q quits".to_string();
+        }
+    }
+
+    pub fn cut(&mut self) {
+        if self.refuse_readonly() {
+            return;
+        }
+        if let Some((a, b)) = self.selection() {
+            let text = self.buf.slice(a, b);
+            if text.is_empty() {
+                return;
+            }
+            self.pending_raw = Some(osc52(&text));
+            self.clipboard = text;
+            self.begin_edit();
+            self.cursor = self.buf.delete_range(a, b);
+            self.anchor = None;
+            self.touched();
+            self.message = "cut".to_string();
+        } else {
+            self.message = "nothing selected".to_string();
+        }
+    }
+
+    pub fn paste_clipboard(&mut self) {
+        if self.clipboard.is_empty() {
+            self.message = "clipboard is empty".to_string();
+            return;
+        }
+        let text = self.clipboard.clone();
+        self.insert_str(&text);
+    }
+
+    // Files ----------------------------------------------------------------
+
+    pub fn save(&mut self) {
+        if self.readonly {
+            self.message = "read-only".to_string();
+            return;
+        }
+        let Some(path) = self.path.clone() else {
+            self.prompt = Some(Prompt::new(PromptKind::SaveAs, String::new()));
+            return;
+        };
+        match fs::write(&path, self.buf.text()) {
+            Ok(_) => {
+                self.mark_saved();
+                self.last_save = Instant::now();
+                self.message = "saved".to_string();
+                self.remember();
+            }
+            Err(e) => self.message = format!("save failed: {e}"),
+        }
+    }
+
+    fn save_as(&mut self, raw: &str) {
+        let path = expand_path(raw);
+        if path.as_os_str().is_empty() {
+            return;
+        }
+        if self.readonly {
+            self.message = "read-only".to_string();
+            return;
+        }
+        match fs::write(&path, self.buf.text()) {
+            Ok(_) => {
+                self.path = Some(path);
+                self.path_label = path_label(self.path.as_deref());
+                self.mark_saved();
+                self.last_save = Instant::now();
+                self.message = "saved".to_string();
+                self.remember();
+            }
+            Err(e) => self.message = format!("save failed: {e}"),
+        }
+    }
+
+    fn open_file(&mut self, raw: &str) {
+        let path = expand_path(raw);
+        if path.as_os_str().is_empty() {
+            return;
+        }
+        if self.modified {
+            self.message = "unsaved changes, save first".to_string();
+            return;
+        }
+        match fs::read(&path) {
+            Ok(bytes) => match String::from_utf8(bytes) {
+                Ok(text) => {
+                    self.buf = Buffer::from_text(&text);
+                    self.path = Some(path.clone());
+                    self.path_label = path_label(self.path.as_deref());
+                    self.cursor = Pos::default();
+                    self.anchor = None;
+                    self.undo.clear();
+                    self.redo.clear();
+                    self.mark_saved();
+                    self.top = 0;
+                    self.invalidate();
+                    if let Some(entry) = self.state.get(&path) {
+                        self.mode = if entry.markdown {
+                            Mode::Markdown
+                        } else {
+                            Mode::Plain
+                        };
+                        self.cursor = self.buf.clamp(Pos::new(entry.line, entry.col));
+                    } else {
+                        self.mode = if is_markdown_path(&path) {
+                            Mode::Markdown
+                        } else {
+                            Mode::Plain
+                        };
+                    }
+                    self.message = format!("opened {}", path.display());
+                    self.invalidate();
+                }
+                Err(_) => self.message = "file is not valid UTF-8".to_string(),
+            },
+            Err(e) => self.message = format!("open failed: {e}"),
+        }
+    }
+
+    fn remember(&mut self) {
+        let Some(path) = self.path.clone() else {
+            return;
+        };
+        self.state.put(Entry {
+            path,
+            line: self.cursor.line,
+            col: self.cursor.col,
+            markdown: self.mode == Mode::Markdown,
+        });
+        self.state.save();
+    }
+
+    pub fn quit(&mut self) {
+        self.message.clear();
+        if self.modified {
+            self.quit_confirm = true;
+            return;
+        }
+        self.finish();
+    }
+
+    fn finish(&mut self) {
+        if self.path.is_some() {
+            self.remember();
+            self.state.save();
+        }
+        self.running = false;
+    }
+
+    fn quit_key(&mut self, k: KeyEvent) {
+        match k.code {
+            KeyCode::Char('s') | KeyCode::Enter => {
+                self.quit_confirm = false;
+                if self.path.is_some() {
+                    self.save();
+                    if !self.modified {
+                        self.finish();
+                    }
+                } else {
+                    self.prompt = Some(Prompt::new(PromptKind::SaveAs, String::new()));
+                }
+            }
+            KeyCode::Char('d') => {
+                self.quit_confirm = false;
+                self.finish();
+            }
+            KeyCode::Esc => self.quit_confirm = false,
+            _ => {}
+        }
+    }
+
+    pub fn toggle_mode(&mut self) {
+        self.mode = match self.mode {
+            Mode::Plain => Mode::Markdown,
+            Mode::Markdown => Mode::Plain,
+        };
+        self.invalidate();
+        self.remember();
+        self.message = match self.mode {
+            Mode::Markdown => "markdown rendering on".to_string(),
+            Mode::Plain => "markdown rendering off".to_string(),
+        };
+    }
+
+    // Search ---------------------------------------------------------------
+
+    pub fn find_prompt(&mut self) {
+        let text = self.search.clone().unwrap_or_default();
+        self.prompt = Some(Prompt::new(PromptKind::Find, text));
+    }
+
+    pub fn find(&mut self, forward: bool) {
+        let Some(query) = self.search.clone().filter(|q| !q.is_empty()) else {
+            self.find_prompt();
+            return;
+        };
+        let pat: Vec<char> = query.chars().collect();
+        let mut hits: Vec<(usize, usize)> = Vec::new();
+        for (li, line) in self.buf.lines.iter().enumerate() {
+            for start in find_in_line(line, &pat) {
+                hits.push((li, start));
+            }
+        }
+        if hits.is_empty() {
+            self.message = format!("not found: {query}");
+            return;
+        }
+        let cursor = (self.cursor.line, self.cursor.col);
+        let next = if forward {
+            hits.iter().find(|h| **h > cursor).or_else(|| hits.first())
+        } else {
+            hits.iter()
+                .rev()
+                .find(|h| **h < cursor)
+                .or_else(|| hits.last())
+        };
+        if let Some(&(line, col)) = next {
+            self.set_pos(Pos::new(line, col), false);
+            self.message = format!("{} matches", hits.len());
+        }
+    }
+
+    pub fn search_hits(&self, line: usize) -> Vec<(usize, usize)> {
+        let Some(query) = &self.search else {
+            return Vec::new();
+        };
+        if query.is_empty() {
+            return Vec::new();
+        }
+        let pat: Vec<char> = query.chars().collect();
+        let Some(chars) = self.buf.lines.get(line) else {
+            return Vec::new();
+        };
+        find_in_line(chars, &pat)
+            .into_iter()
+            .map(|start| (start, start + pat.len()))
+            .collect()
+    }
+
+    // Prompt ---------------------------------------------------------------
+
+    fn prompt_key(&mut self, k: KeyEvent) {
+        let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+        match k.code {
+            KeyCode::Esc => {
+                self.prompt = None;
+                return;
+            }
+            KeyCode::Enter => {
+                let Some(prompt) = self.prompt.take() else {
+                    return;
+                };
+                match prompt.kind {
+                    PromptKind::Open => self.open_file(&prompt.text),
+                    PromptKind::SaveAs => self.save_as(&prompt.text),
+                    PromptKind::Find => {
+                        self.search = Some(prompt.text);
+                        self.find(true);
+                    }
+                }
+                return;
+            }
+            _ => {}
+        }
+
+        let Some(prompt) = self.prompt.as_mut() else {
+            return;
+        };
+        match k.code {
+            KeyCode::Backspace => prompt.backspace(),
+            KeyCode::Delete => prompt.delete(),
+            KeyCode::Left => prompt.cursor = prompt.cursor.saturating_sub(1),
+            KeyCode::Right => {
+                if prompt.cursor < prompt.text.chars().count() {
+                    prompt.cursor += 1;
+                }
+            }
+            KeyCode::Home => prompt.cursor = 0,
+            KeyCode::End => prompt.cursor = prompt.text.chars().count(),
+            KeyCode::Char('u') if ctrl => {
+                prompt.text.clear();
+                prompt.cursor = 0;
+            }
+            KeyCode::Char(c) if !ctrl => prompt.insert(c),
+            _ => {}
+        }
+    }
+
+    // Events ---------------------------------------------------------------
+
+    pub fn on_key(&mut self, k: KeyEvent) {
+        if self.help {
+            if matches!(k.code, KeyCode::Esc | KeyCode::F(1) | KeyCode::Char('q')) {
+                self.help = false;
+            }
+            return;
+        }
+        if self.quit_confirm {
+            self.quit_key(k);
+            return;
+        }
+        if self.prompt.is_some() {
+            self.message.clear();
+            self.prompt_key(k);
+            return;
+        }
+        self.message.clear();
+
+        let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+        let shift = k.modifiers.contains(KeyModifiers::SHIFT);
+        let alt = k.modifiers.contains(KeyModifiers::ALT);
+
+        match k.code {
+            KeyCode::Char('q') if ctrl => self.quit(),
+            KeyCode::Char('s') if ctrl => self.save(),
+            KeyCode::Char('o') if ctrl => {
+                let start = self
+                    .path
+                    .as_ref()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                self.prompt = Some(Prompt::new(PromptKind::Open, start));
+            }
+            KeyCode::Char('f') if ctrl => self.find_prompt(),
+            KeyCode::Char('z') if ctrl => {
+                if shift {
+                    self.redo();
+                } else {
+                    self.undo();
+                }
+            }
+            KeyCode::Char('y') if ctrl => self.redo(),
+            KeyCode::Char('a') if ctrl => self.select_all(),
+            KeyCode::Char('c') if ctrl => self.copy(),
+            KeyCode::Char('x') if ctrl => self.cut(),
+            KeyCode::Char('v') if ctrl => self.paste_clipboard(),
+            KeyCode::Char('m') if alt => self.toggle_mode(),
+            KeyCode::Char('z') if alt => {
+                self.focus = !self.focus;
+                self.invalidate();
+            }
+            KeyCode::F(1) => self.help = true,
+            KeyCode::F(2) => self.toggle_mode(),
+            KeyCode::F(3) => self.find(!shift),
+            KeyCode::Esc => {
+                self.anchor = None;
+                self.goal = None;
+            }
+            KeyCode::Enter => self.newline(),
+            KeyCode::Tab => self.tab(),
+            KeyCode::BackTab => self.outdent(),
+            KeyCode::Backspace => self.backspace(),
+            KeyCode::Delete => self.delete_forward(),
+            KeyCode::Left if ctrl => {
+                let pos = self.buf.prev_word(self.cursor);
+                self.set_pos(pos, shift);
+                self.goal = None;
+            }
+            KeyCode::Right if ctrl => {
+                let pos = self.buf.next_word(self.cursor);
+                self.set_pos(pos, shift);
+                self.goal = None;
+            }
+            KeyCode::Left => self.left(shift),
+            KeyCode::Right => self.right(shift),
+            KeyCode::Up if ctrl => self.paragraph(false, shift),
+            KeyCode::Down if ctrl => self.paragraph(true, shift),
+            KeyCode::Up => self.vertical(-1, shift),
+            KeyCode::Down => self.vertical(1, shift),
+            KeyCode::PageUp => {
+                let n = self.text_height.saturating_sub(1).max(1) as isize;
+                self.vertical(-n, shift);
+            }
+            KeyCode::PageDown => {
+                let n = self.text_height.saturating_sub(1).max(1) as isize;
+                self.vertical(n, shift);
+            }
+            KeyCode::Home if ctrl => {
+                self.set_pos(Pos::default(), shift);
+                self.goal = None;
+            }
+            KeyCode::End if ctrl => {
+                self.set_pos(self.buf.last_pos(), shift);
+                self.goal = None;
+            }
+            KeyCode::Home => self.row_start(shift),
+            KeyCode::End => self.row_end(shift),
+            KeyCode::Char(c) if !ctrl && !alt => self.insert_char(c),
+            _ => {}
+        }
+    }
+
+    pub fn on_mouse(&mut self, m: MouseEvent) {
+        if self.help || self.quit_confirm || self.prompt.is_some() {
+            return;
+        }
+        let max_top = self.layout.total.saturating_sub(self.text_height);
+        match m.kind {
+            MouseEventKind::Down(MouseButton::Left) => {
+                let x = m.column as usize;
+                let y = m.row as usize;
+                if y >= self.text_height || x < self.text_left as usize {
+                    return;
+                }
+                let flat = self.top + y;
+                if flat >= self.layout.total {
+                    return;
+                }
+                let (line, row) = self.layout.locate(flat);
+                let col = self.layout.col_at(line, row, x - self.text_left as usize);
+                let extend = m.modifiers.contains(KeyModifiers::SHIFT);
+                self.set_pos(Pos::new(line, col), extend);
+                self.message.clear();
+            }
+            MouseEventKind::ScrollDown => {
+                self.top = (self.top + 3).min(max_top);
+                self.auto_scroll = false;
+            }
+            MouseEventKind::ScrollUp => {
+                self.top = self.top.saturating_sub(3);
+                self.auto_scroll = false;
+            }
+            _ => {}
+        }
+    }
+
+    /// A buffer that is empty and untouched, so the first screen can offer a hint.
+    #[allow(dead_code)]
+    pub fn is_new_buffer(&self) -> bool {
+        self.buf.lines.len() == 1 && self.buf.lines[0].is_empty() && !self.modified
+    }
+
+    pub fn tick(&mut self) -> bool {
+        if self.config.autosave == 0 || !self.modified || self.path.is_none() {
+            return false;
+        }
+        if self.last_save.elapsed() >= Duration::from_secs(self.config.autosave) {
+            self.save();
+            return true;
+        }
+        false
+    }
+
+    pub fn take_raw(&mut self) -> Option<String> {
+        self.pending_raw.take()
+    }
+}
+
+fn find_in_line(line: &[char], pat: &[char]) -> Vec<usize> {
+    let mut hits = Vec::new();
+    if pat.is_empty() || line.len() < pat.len() {
+        return hits;
+    }
+    let mut i = 0;
+    while i + pat.len() <= line.len() {
+        if line[i..i + pat.len()]
+            .iter()
+            .zip(pat)
+            .all(|(a, b)| a.eq_ignore_ascii_case(b))
+        {
+            hits.push(i);
+        }
+        i += 1;
+    }
+    hits
+}
+
+/// Prefix to insert after a newline inside a markdown list, and where the
+/// marker text starts on the current line.
+fn list_prefix(chars: &[char]) -> Option<(usize, String)> {
+    let indent = chars.iter().take_while(|c| **c == ' ').count();
+    let rest = &chars[indent..];
+    if rest.is_empty() {
+        return None;
+    }
+    let indent_s: String = chars[..indent].iter().collect();
+
+    if rest[0] == '>' {
+        let mut end = 0;
+        while end < rest.len() && rest[end] == '>' {
+            end += 1;
+        }
+        if rest.get(end) == Some(&' ') {
+            end += 1;
+        }
+        let prefix: String = rest[..end].iter().collect();
+        return Some((indent + end, format!("{indent_s}{prefix}")));
+    }
+
+    if matches!(rest[0], '-' | '*' | '+') && rest.get(1) == Some(&' ') {
+        if rest.get(2) == Some(&'[') && rest.get(4) == Some(&']') && rest.get(5) == Some(&' ') {
+            return Some((indent + 6, format!("{indent_s}{} [ ] ", rest[0])));
+        }
+        return Some((indent + 2, format!("{indent_s}{} ", rest[0])));
+    }
+
+    let digits = rest.iter().take_while(|c| c.is_ascii_digit()).count();
+    if digits > 0 && digits <= 9 {
+        if let Some(sep @ ('.' | ')')) = rest.get(digits).copied() {
+            if rest.get(digits + 1) == Some(&' ') {
+                let n: u64 = rest[..digits]
+                    .iter()
+                    .collect::<String>()
+                    .parse()
+                    .unwrap_or(1);
+                return Some((indent + digits + 2, format!("{indent_s}{}{sep} ", n + 1)));
+            }
+        }
+    }
+
+    None
+}
+
+fn is_markdown_path(path: &Path) -> bool {
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "md" | "markdown" | "mdown" | "mkd" | "mkdn"
+    )
+}
+
+/// Absolute path with the home directory shortened to ~, so several windows
+/// never show the same bare filename for different files.
+fn path_label(path: Option<&Path>) -> String {
+    let Some(p) = path else {
+        return "[no name]".to_string();
+    };
+    let abs = if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(p))
+            .unwrap_or_else(|_| p.to_path_buf())
+    };
+    if let Some(home) = std::env::var("HOME").ok().filter(|h| !h.is_empty()) {
+        if let Ok(rest) = abs.strip_prefix(Path::new(&home)) {
+            if rest.as_os_str().is_empty() {
+                return "~".to_string();
+            }
+            return format!("~/{}", rest.display());
+        }
+    }
+    abs.display().to_string()
+}
+
+fn expand_path(raw: &str) -> PathBuf {
+    let raw = raw.trim();
+    if let Some(rest) = raw.strip_prefix("~/") {
+        let home = std::env::var("HOME").unwrap_or_default();
+        return PathBuf::from(home).join(rest);
+    }
+    PathBuf::from(raw)
+}
+
+fn osc52(text: &str) -> String {
+    format!("\x1b]52;c;{}\x1b\\", base64(text.as_bytes()))
+}
+
+fn base64(data: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    for chunk in data.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = *chunk.get(1).unwrap_or(&0) as u32;
+        let b2 = *chunk.get(2).unwrap_or(&0) as u32;
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((n >> 6) & 63) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(n & 63) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn app(text: &str, markdown: bool) -> App {
+        let mut app = App::new(None, Some(text.to_string()), None, Some(markdown), false).unwrap();
+        app.prepare(40, 20);
+        app
+    }
+
+    #[test]
+    fn typing_run_is_one_undo_step() {
+        let mut app = app("", false);
+        for c in "hello".chars() {
+            app.insert_char(c);
+        }
+        assert_eq!(app.buf.text(), "hello");
+        app.undo();
+        assert_eq!(app.buf.text(), "");
+        app.redo();
+        assert_eq!(app.buf.text(), "hello");
+    }
+
+    #[test]
+    fn movement_breaks_the_typing_run() {
+        let mut app = app("", false);
+        app.insert_char('a');
+        app.right(false);
+        app.insert_char('b');
+        app.undo();
+        assert_eq!(app.buf.text(), "a");
+        app.undo();
+        assert_eq!(app.buf.text(), "");
+    }
+
+    #[test]
+    fn vertical_moves_by_visual_row() {
+        let mut app = app("aaaa bbbb cccc", false);
+        app.prepare(5, 10);
+        app.vertical(1, false);
+        assert_eq!(app.cursor.line, 0);
+        assert_eq!(app.cursor.col, 5);
+        app.vertical(1, false);
+        assert_eq!(app.cursor.col, 10);
+        app.vertical(-1, false);
+        assert_eq!(app.cursor.col, 5);
+    }
+
+    #[test]
+    fn vertical_keeps_the_goal_column() {
+        let mut app = app("long line here\nx\n", false);
+        app.prepare(20, 10);
+        app.cursor = Pos::new(0, 12);
+        app.vertical(1, false);
+        assert_eq!(app.cursor, Pos::new(1, 1));
+        app.vertical(-1, false);
+        assert_eq!(app.cursor, Pos::new(0, 12));
+    }
+
+    #[test]
+    fn paragraph_jumps_between_blocks() {
+        let mut app = app("one\ntwo\n\nthree\nfour\n", false);
+        app.paragraph(true, false);
+        assert_eq!(app.cursor, Pos::new(3, 0));
+        app.paragraph(false, false);
+        assert_eq!(app.cursor, Pos::new(0, 0));
+    }
+
+    #[test]
+    fn newline_continues_a_list() {
+        let mut app = app("- item", true);
+        app.cursor = app.buf.last_pos();
+        app.newline();
+        assert_eq!(app.buf.text(), "- item\n- ");
+        assert_eq!(app.cursor, Pos::new(1, 2));
+    }
+
+    #[test]
+    fn newline_clears_an_empty_list_item() {
+        let mut app = app("- ", true);
+        app.cursor = app.buf.last_pos();
+        app.newline();
+        assert_eq!(app.buf.text(), "");
+        assert_eq!(app.cursor, Pos::new(0, 0));
+    }
+
+    #[test]
+    fn newline_does_not_add_bullets_in_plain_mode() {
+        let mut app = app("- item", false);
+        app.cursor = app.buf.last_pos();
+        app.newline();
+        assert_eq!(app.buf.text(), "- item\n");
+    }
+
+    #[test]
+    fn backspace_at_start_does_not_mark_modified() {
+        let mut app = app("", false);
+        app.backspace();
+        app.delete_forward();
+        assert!(!app.modified);
+    }
+
+    #[test]
+    fn reveal_line_keeps_source_while_editing() {
+        let mut app = app("# Title\n\nbody", true);
+        app.prepare(40, 10);
+        let cols: usize = app.layout.lines[0].rows.iter().map(|r| r.width()).sum();
+        assert_eq!(cols, 7);
+        app.vertical(1, false);
+        app.prepare(40, 10);
+        let cols: usize = app.layout.lines[0].rows.iter().map(|r| r.width()).sum();
+        assert_eq!(cols, 5);
+    }
+
+    #[test]
+    fn selection_survives_extend() {
+        let mut app = app("hello", false);
+        app.cursor = Pos::new(0, 1);
+        app.right(true);
+        app.right(true);
+        assert_eq!(app.selection(), Some((Pos::new(0, 1), Pos::new(0, 3))));
+        app.insert_char('X');
+        assert_eq!(app.buf.text(), "hXlo");
+    }
+
+    #[test]
+    fn markdown_extension_selects_the_mode() {
+        let dir = std::env::temp_dir();
+        let md = dir.join(format!("te-mode-{}.md", std::process::id()));
+        let txt = dir.join(format!("te-mode-{}.txt", std::process::id()));
+        std::fs::write(&md, "# hi").unwrap();
+        std::fs::write(&txt, "hi").unwrap();
+
+        let auto = App::new(Some(md.clone()), None, None, None, false).unwrap();
+        assert_eq!(auto.mode, Mode::Markdown);
+        let forced = App::new(Some(md.clone()), None, None, Some(false), false).unwrap();
+        assert_eq!(forced.mode, Mode::Plain);
+        let plain = App::new(Some(txt.clone()), None, None, None, false).unwrap();
+        assert_eq!(plain.mode, Mode::Plain);
+        let forced_md = App::new(Some(txt.clone()), None, None, Some(true), false).unwrap();
+        assert_eq!(forced_md.mode, Mode::Markdown);
+
+        let _ = std::fs::remove_file(md);
+        let _ = std::fs::remove_file(txt);
+    }
+
+    #[test]
+    fn deleting_back_to_saved_text_clears_modified() {
+        let mut app = app("hi", false);
+        app.cursor = app.buf.last_pos();
+        app.insert_char('!');
+        assert!(app.modified);
+        app.backspace();
+        assert!(!app.modified);
+    }
+
+    #[test]
+    fn undo_back_to_saved_text_clears_modified() {
+        let mut app = app("hi", false);
+        app.cursor = app.buf.last_pos();
+        app.insert_char('!');
+        assert!(app.modified);
+        app.undo();
+        assert!(!app.modified);
+        app.redo();
+        assert!(app.modified);
+    }
+
+    #[test]
+    fn quit_asks_before_discarding_changes() {
+        let mut app = app("hi", false);
+        app.insert_char('!');
+        app.quit();
+        assert!(app.quit_confirm);
+        assert!(app.running);
+        app.on_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE));
+        assert!(!app.running);
+    }
+
+    #[test]
+    fn clean_quit_does_not_ask() {
+        let mut app = app("hi", false);
+        app.quit();
+        assert!(!app.running);
+    }
+
+    #[test]
+    fn path_label_is_absolute() {
+        let dir = std::env::temp_dir();
+        let label = path_label(Some(&dir.join("notes.md")));
+        assert!(label.ends_with("notes.md"));
+        assert!(label.starts_with(dir.display().to_string().as_str()));
+        assert_eq!(path_label(None), "[no name]");
+    }
+
+    #[test]
+    fn base64_known_values() {
+        assert_eq!(base64(b""), "");
+        assert_eq!(base64(b"f"), "Zg==");
+        assert_eq!(base64(b"fo"), "Zm8=");
+        assert_eq!(base64(b"foo"), "Zm9v");
+        assert_eq!(base64(b"foobar"), "Zm9vYmFy");
+    }
+
+    #[test]
+    fn list_prefix_continues_bullets() {
+        let chars: Vec<char> = "  - item".chars().collect();
+        assert_eq!(list_prefix(&chars), Some((4, "  - ".to_string())));
+    }
+
+    #[test]
+    fn list_prefix_increments_numbers() {
+        let chars: Vec<char> = "9. item".chars().collect();
+        assert_eq!(list_prefix(&chars), Some((3, "10. ".to_string())));
+    }
+
+    #[test]
+    fn list_prefix_keeps_tasks() {
+        let chars: Vec<char> = "- [x] done".chars().collect();
+        assert_eq!(list_prefix(&chars), Some((6, "- [ ] ".to_string())));
+    }
+
+    #[test]
+    fn list_prefix_quotes() {
+        let chars: Vec<char> = "> said".chars().collect();
+        assert_eq!(list_prefix(&chars), Some((2, "> ".to_string())));
+    }
+
+    #[test]
+    fn list_prefix_ignores_paragraphs() {
+        let chars: Vec<char> = "hello".chars().collect();
+        assert_eq!(list_prefix(&chars), None);
+    }
+
+    #[test]
+    fn find_is_ascii_case_insensitive() {
+        let line: Vec<char> = "Hello hello".chars().collect();
+        let pat: Vec<char> = "hello".chars().collect();
+        assert_eq!(find_in_line(&line, &pat), vec![0, 6]);
+    }
+
+    #[test]
+    fn find_skips_overlaps() {
+        let line: Vec<char> = "aaaa".chars().collect();
+        let pat: Vec<char> = "aa".chars().collect();
+        assert_eq!(find_in_line(&line, &pat), vec![0, 1, 2]);
+    }
+}
