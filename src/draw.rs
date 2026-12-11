@@ -401,40 +401,61 @@ fn truncate_left(text: &str, max: usize) -> String {
     format!("…{}", tail.into_iter().collect::<String>())
 }
 
+const HELP_ROWS: &[(&str, &str, &str, &str)] = &[
+    ("Ctrl+Q", "quit", "Ctrl+S", "save"),
+    ("Ctrl+O", "open file", "Ctrl+F", "find"),
+    ("F3", "find next", "Shift+F3", "find previous"),
+    ("Ctrl+Z", "undo", "Ctrl+Y", "redo"),
+    ("Ctrl+A", "select all", "Ctrl+C", "copy"),
+    ("Ctrl+X", "cut", "Ctrl+V", "paste"),
+    ("F2 / Alt+M", "markdown on/off", "Alt+Z", "focus mode"),
+    ("Arrows", "move by row", "Esc", "clear selection"),
+    ("Ctrl+Left/Right", "word", "Ctrl+Up/Down", "paragraph"),
+    ("Home/End", "row ends", "Ctrl+Home/End", "file ends"),
+    ("PgUp/PgDn", "scroll", "", ""),
+];
+
+fn help_lines() -> Vec<String> {
+    let key_w = HELP_ROWS.iter().map(|r| r.0.len()).max().unwrap_or(0);
+    let action_w = HELP_ROWS.iter().map(|r| r.1.len()).max().unwrap_or(0);
+    let key2_w = HELP_ROWS.iter().map(|r| r.2.len()).max().unwrap_or(0);
+    let mut lines = vec!["text-editor".to_string(), String::new()];
+    for (key, action, key2, action2) in HELP_ROWS {
+        let mut line = format!("{:<kw$}  {:<aw$}", key, action, kw = key_w, aw = action_w);
+        if !key2.is_empty() {
+            line.push_str(&format!("  {:<k2w$}  {}", key2, action2, k2w = key2_w));
+        }
+        lines.push(line.trim_end().to_string());
+    }
+    lines.push(String::new());
+    lines.push("Press Esc to close".to_string());
+    lines
+}
+
 fn draw_help(app: &mut App, p: &mut Painter, w: u16, h: u16) -> io::Result<()> {
-    let lines = [
-        "text-editor",
-        "",
-        "Ctrl+Q  quit              Ctrl+S  save",
-        "Ctrl+O  open file         Ctrl+F  find",
-        "F3      find next         Shift+F3 find previous",
-        "Ctrl+Z  undo              Ctrl+Y  redo",
-        "F2      markdown on/off   Alt+M   markdown on/off",
-        "Alt+Z   focus mode        Ctrl+A  select all",
-        "Ctrl+C  copy  Ctrl+X cut  Ctrl+V  paste",
-        "Arrows  move by screen row",
-        "Ctrl+Left/Right  word     Ctrl+Up/Down  paragraph",
-        "Home/End  row ends        Ctrl+Home/End  file ends",
-        "PgUp/PgDn scroll          Esc  clear selection",
-        "",
-        "Press Esc to close",
-    ];
-    let bw = 58u16.min(w.saturating_sub(2)).max(20);
-    let bh = (lines.len() as u16 + 4).min(h.saturating_sub(1));
+    let lines = help_lines();
+    let content = lines
+        .iter()
+        .map(|line| UnicodeWidthStr::width(line.as_str()))
+        .max()
+        .unwrap_or(0) as u16;
+    let bw = (content + 2).min(w.saturating_sub(2)).max(20);
+    let bh = (lines.len() as u16 + 2).min(h.saturating_sub(1));
     let (x0, y0) = box_origin(w, h, bw, bh);
     let style = app.theme.status;
     panel(p, x0, y0, bw, bh, style)?;
     for (i, line) in lines.iter().enumerate() {
-        let y = y0 + 2 + i as u16;
+        let y = y0 + 1 + i as u16;
         if y >= y0 + bh {
             break;
         }
-        p.put(
-            x0 + 1,
-            y,
-            &take_width(line, bw.saturating_sub(2) as usize),
-            style,
-        )?;
+        let text = take_width(line, bw.saturating_sub(2) as usize);
+        let line_style = if i == 0 {
+            app.theme.status_accent
+        } else {
+            style
+        };
+        p.put(x0 + 1, y, &text, line_style)?;
     }
     app.caret = None;
     Ok(())
