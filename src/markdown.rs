@@ -92,7 +92,8 @@ impl<'a> MarkdownRenderer<'a> {
                     .all(|c| *c == ' ' || *c == fc || *c == '\r');
             if closes {
                 self.fence = None;
-                return styled(chars, t.marker, tab);
+                // The closing fence is blank; the code color marks the block.
+                return Vec::new();
             }
             return styled(chars, t.code_block, tab);
         }
@@ -102,7 +103,18 @@ impl<'a> MarkdownRenderer<'a> {
             let run = rest.iter().take_while(|c| **c == fc).count();
             if run >= 3 {
                 self.fence = Some(fc);
-                return styled(chars, t.marker, tab);
+                // The opening fence shows its language as a quiet label.
+                let mut start = indent + run;
+                while start < chars.len() && chars[start].is_whitespace() {
+                    start += 1;
+                }
+                let mut end = chars.len();
+                while end > start && chars[end - 1].is_whitespace() {
+                    end -= 1;
+                }
+                let mut out = Vec::new();
+                push_range(&mut out, chars, start, end, t.marker, tab);
+                return out;
             }
         }
 
@@ -593,6 +605,24 @@ mod tests {
     #[test]
     fn table_cells_keep_emphasis() {
         assert_eq!(render("| **a** | b |", 99, true), "| a | b |");
+    }
+
+    #[test]
+    fn fence_opening_shows_language_label() {
+        let theme = Theme::default();
+        let mut r = MarkdownRenderer::new(&theme, 4, 99, true);
+        let fence: Vec<char> = "```rust".chars().collect();
+        let out: String = r.line(0, &fence).iter().map(|g| g.ch).collect();
+        assert_eq!(out, "rust");
+    }
+
+    #[test]
+    fn fence_closing_is_blank() {
+        let theme = Theme::default();
+        let mut r = MarkdownRenderer::new(&theme, 4, 99, true);
+        let open: Vec<char> = "```".chars().collect();
+        assert!(r.line(0, &open).is_empty());
+        assert!(r.line(1, &open).is_empty());
     }
 
     #[test]

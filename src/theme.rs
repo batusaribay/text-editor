@@ -84,10 +84,7 @@ impl Default for Theme {
                 ..Style::PLAIN
             }),
             code: Style::fg(Color::Yellow),
-            code_block: Style::fg(Color::Yellow).patch(Style {
-                dim: true,
-                ..Style::PLAIN
-            }),
+            code_block: Style::fg(Color::Yellow),
             link: Style::fg(Color::Blue).patch(Style {
                 underline: true,
                 ..Style::PLAIN

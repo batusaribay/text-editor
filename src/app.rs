@@ -1,7 +1,7 @@
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 
@@ -12,6 +12,7 @@ use crate::markdown::{MarkdownRenderer, plain};
 use crate::theme::Theme;
 
 const UNDO_LIMIT: usize = 400;
+const MESSAGE_TTL: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Mode {
@@ -109,6 +110,7 @@ pub struct App {
 
     pub prompt: Option<Prompt>,
     pub message: String,
+    message_at: Instant,
     pub search: Option<String>,
     pub modified: bool,
     pub running: bool,
@@ -120,6 +122,8 @@ pub struct App {
     pub words: usize,
     dirty_words: bool,
     saved_lines: Vec<Vec<char>>,
+    disk: Option<Stamp>,
+    disk_notified: bool,
     pub caret: Option<(u16, u16)>,
     pub pending_raw: Option<String>,
     pub clipboard: String,
@@ -186,6 +190,7 @@ impl App {
         let words = buf.word_count();
         let saved_lines = buf.lines.clone();
         let path_label = path_label(path.as_deref());
+        let disk = path.as_deref().and_then(stamp);
 
         Ok(App {
             buf,
@@ -215,6 +220,7 @@ impl App {
             typing: false,
             prompt: None,
             message: String::new(),
+            message_at: Instant::now(),
             search: None,
             modified: false,
             running: true,
@@ -226,6 +232,8 @@ impl App {
             words,
             dirty_words: false,
             saved_lines,
+            disk,
+            disk_notified: false,
             caret: None,
             pending_raw: None,
             clipboard: String::new(),
@@ -373,6 +381,11 @@ impl App {
         self.invalidate();
     }
 
+    fn flash(&mut self, message: impl Into<String>) {
+        self.message = message.into();
+        self.message_at = Instant::now();
+    }
+
     /// Recompute the dirty flag against the last saved content, so typing
     /// something and deleting it again leaves the buffer clean.
     fn touched(&mut self) {
@@ -389,7 +402,7 @@ impl App {
 
     fn refuse_readonly(&mut self) -> bool {
         if self.readonly {
-            self.message = "read-only".to_string();
+            self.flash("read-only");
             return true;
         }
         false
@@ -553,7 +566,7 @@ impl App {
             self.touched();
             self.invalidate();
         } else {
-            self.message = "nothing to undo".to_string();
+            self.flash("nothing to undo");
         }
     }
 
@@ -571,7 +584,7 @@ impl App {
             self.touched();
             self.invalidate();
         } else {
-            self.message = "nothing to redo".to_string();
+            self.flash("nothing to redo");
         }
     }
 
@@ -609,30 +622,14 @@ impl App {
     }
 
     fn left(&mut self, extend: bool) {
-        let pos = if self.cursor.col == 0 {
-            if self.cursor.line == 0 {
-                self.cursor
-            } else {
-                let line = self.cursor.line - 1;
-                Pos::new(line, self.buf.len(line))
-            }
-        } else {
-            Pos::new(self.cursor.line, self.cursor.col - 1)
-        };
+        let pos = Pos::new(self.cursor.line, self.cursor.col.saturating_sub(1));
         self.set_pos(pos, extend);
         self.goal = None;
     }
 
     fn right(&mut self, extend: bool) {
-        let pos = if self.cursor.col >= self.buf.len(self.cursor.line) {
-            if self.cursor.line + 1 >= self.buf.lines.len() {
-                self.cursor
-            } else {
-                Pos::new(self.cursor.line + 1, 0)
-            }
-        } else {
-            Pos::new(self.cursor.line, self.cursor.col + 1)
-        };
+        let end = self.buf.len(self.cursor.line);
+        let pos = Pos::new(self.cursor.line, (self.cursor.col + 1).min(end));
         self.set_pos(pos, extend);
         self.goal = None;
     }
@@ -684,10 +681,10 @@ impl App {
             if !text.is_empty() {
                 self.pending_raw = Some(osc52(&text));
                 self.clipboard = text;
-                self.message = "copied".to_string();
+                self.flash("copied");
             }
         } else {
-            self.message = "nothing selected, Ctrl+Q quits".to_string();
+            self.flash("nothing selected, Ctrl+Q quits");
         }
     }
 
@@ -706,15 +703,15 @@ impl App {
             self.cursor = self.buf.delete_range(a, b);
             self.anchor = None;
             self.touched();
-            self.message = "cut".to_string();
+            self.flash("cut");
         } else {
-            self.message = "nothing selected".to_string();
+            self.flash("nothing selected");
         }
     }
 
     pub fn paste_clipboard(&mut self) {
         if self.clipboard.is_empty() {
-            self.message = "clipboard is empty".to_string();
+            self.flash("clipboard is empty");
             return;
         }
         let text = self.clipboard.clone();
@@ -725,7 +722,7 @@ impl App {
 
     pub fn save(&mut self) {
         if self.readonly {
-            self.message = "read-only".to_string();
+            self.flash("read-only");
             return;
         }
         let Some(path) = self.path.clone() else {
@@ -735,10 +732,12 @@ impl App {
         match fs::write(&path, self.buf.text()) {
             Ok(_) => {
                 self.mark_saved();
-                self.message = "saved".to_string();
+                self.disk = stamp(&path);
+                self.disk_notified = false;
+                self.flash("saved");
                 self.remember();
             }
-            Err(e) => self.message = format!("save failed: {e}"),
+            Err(e) => self.flash(format!("save failed: {e}")),
         }
     }
 
@@ -748,7 +747,7 @@ impl App {
             return;
         }
         if self.readonly {
-            self.message = "read-only".to_string();
+            self.flash("read-only");
             return;
         }
         match fs::write(&path, self.buf.text()) {
@@ -756,10 +755,12 @@ impl App {
                 self.path = Some(path);
                 self.path_label = path_label(self.path.as_deref());
                 self.mark_saved();
-                self.message = "saved".to_string();
+                self.disk = self.path.as_deref().and_then(stamp);
+                self.disk_notified = false;
+                self.flash("saved");
                 self.remember();
             }
-            Err(e) => self.message = format!("save failed: {e}"),
+            Err(e) => self.flash(format!("save failed: {e}")),
         }
     }
 
@@ -769,7 +770,7 @@ impl App {
             return;
         }
         if self.modified {
-            self.message = "unsaved changes, save first".to_string();
+            self.flash("unsaved changes, save first");
             return;
         }
         match fs::read(&path) {
@@ -783,6 +784,8 @@ impl App {
                     self.undo.clear();
                     self.redo.clear();
                     self.mark_saved();
+                    self.disk = stamp(&path);
+                    self.disk_notified = false;
                     self.top = 0;
                     self.invalidate();
                     if let Some(entry) = self.state.get(&path) {
@@ -799,12 +802,12 @@ impl App {
                             Mode::Plain
                         };
                     }
-                    self.message = format!("opened {}", path.display());
+                    self.flash(format!("opened {}", path.display()));
                     self.invalidate();
                 }
-                Err(_) => self.message = "file is not valid UTF-8".to_string(),
+                Err(_) => self.flash("file is not valid UTF-8"),
             },
-            Err(e) => self.message = format!("open failed: {e}"),
+            Err(e) => self.flash(format!("open failed: {e}")),
         }
     }
 
@@ -867,10 +870,11 @@ impl App {
         };
         self.invalidate();
         self.remember();
-        self.message = match self.mode {
-            Mode::Markdown => "markdown rendering on".to_string(),
-            Mode::Plain => "markdown rendering off".to_string(),
+        let message = match self.mode {
+            Mode::Markdown => "markdown rendering on",
+            Mode::Plain => "markdown rendering off",
         };
+        self.flash(message);
     }
 
     // Search ---------------------------------------------------------------
@@ -893,7 +897,7 @@ impl App {
             }
         }
         if hits.is_empty() {
-            self.message = format!("not found: {query}");
+            self.flash(format!("not found: {query}"));
             return;
         }
         let cursor = (self.cursor.line, self.cursor.col);
@@ -907,7 +911,7 @@ impl App {
         };
         if let Some(&(line, col)) = next {
             self.set_pos(Pos::new(line, col), false);
-            self.message = format!("{} matches", hits.len());
+            self.flash(format!("{} matches", hits.len()));
         }
     }
 
@@ -1122,14 +1126,72 @@ impl App {
     }
 
     pub fn tick(&mut self) -> bool {
-        if self.config.autosave == 0 || !self.modified || self.readonly || self.path.is_none() {
+        let mut changed = false;
+        if !self.message.is_empty() && self.message_at.elapsed() >= MESSAGE_TTL {
+            self.message.clear();
+            changed = true;
+        }
+        if self.config.autosave > 0
+            && self.modified
+            && !self.readonly
+            && self.path.is_some()
+            && self.last_edit.elapsed() >= Duration::from_secs(self.config.autosave)
+        {
+            self.save();
+            changed = true;
+        }
+        changed |= self.check_disk();
+        changed
+    }
+
+    /// Reload a clean buffer when the file changed underneath, and warn once
+    /// when there are local edits that a reload would discard.
+    fn check_disk(&mut self) -> bool {
+        let Some(path) = self.path.clone() else {
+            return false;
+        };
+        let Some(current) = stamp(&path) else {
+            return false;
+        };
+        if self.disk == Some(current) {
+            self.disk_notified = false;
             return false;
         }
-        if self.last_edit.elapsed() >= Duration::from_secs(self.config.autosave) {
-            self.save();
-            return true;
+        if self.modified {
+            if !self.disk_notified {
+                self.disk_notified = true;
+                self.flash("changed on disk");
+                return true;
+            }
+            return false;
         }
-        false
+        let Ok(bytes) = fs::read(&path) else {
+            self.disk = Some(current);
+            return false;
+        };
+        let Ok(text) = String::from_utf8(bytes) else {
+            self.disk = Some(current);
+            self.flash("file is not valid UTF-8");
+            return true;
+        };
+        let fresh = Buffer::from_text(&text);
+        let mut redraw = false;
+        if fresh.lines != self.buf.lines {
+            self.buf = fresh;
+            self.cursor = self.buf.clamp(self.cursor);
+            self.anchor = None;
+            self.undo.clear();
+            self.redo.clear();
+            self.saved_lines = self.buf.lines.clone();
+            self.modified = false;
+            self.dirty_words = true;
+            self.invalidate();
+            self.flash("reloaded");
+            redraw = true;
+        }
+        self.disk = Some(current);
+        self.disk_notified = false;
+        redraw
     }
 
     pub fn take_raw(&mut self) -> Option<String> {
@@ -1234,6 +1296,20 @@ fn path_label(path: Option<&Path>) -> String {
         }
     }
     abs.display().to_string()
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Stamp {
+    modified: SystemTime,
+    len: u64,
+}
+
+fn stamp(path: &Path) -> Option<Stamp> {
+    let meta = fs::metadata(path).ok()?;
+    Some(Stamp {
+        modified: meta.modified().ok()?,
+        len: meta.len(),
+    })
 }
 
 fn expand_path(raw: &str) -> PathBuf {
@@ -1493,6 +1569,66 @@ mod tests {
         assert!(label.ends_with("notes.md"));
         assert!(label.starts_with(dir.display().to_string().as_str()));
         assert_eq!(path_label(None), "[no name]");
+    }
+
+    #[test]
+    fn reloads_a_clean_buffer_when_the_file_changes() {
+        let dir = std::env::temp_dir();
+        let path = dir.join(format!("te-reload-{}.md", std::process::id()));
+        std::fs::write(&path, "one").unwrap();
+        let mut app = App::new(
+            Some(path.clone()),
+            None,
+            None,
+            None,
+            false,
+            Some(false),
+            Some(0),
+        )
+        .unwrap();
+        std::fs::write(&path, "one two three").unwrap();
+        app.tick();
+        assert_eq!(app.buf.text(), "one two three");
+        assert!(!app.modified);
+        assert_eq!(app.message, "reloaded");
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn keeps_local_edits_when_the_file_changes() {
+        let dir = std::env::temp_dir();
+        let path = dir.join(format!("te-conflict-{}.md", std::process::id()));
+        std::fs::write(&path, "one").unwrap();
+        let mut app = App::new(
+            Some(path.clone()),
+            None,
+            None,
+            None,
+            false,
+            Some(false),
+            Some(0),
+        )
+        .unwrap();
+        app.insert_char('X');
+        std::fs::write(&path, "external").unwrap();
+        app.tick();
+        assert_eq!(app.buf.text(), "Xone");
+        assert!(app.modified);
+        assert_eq!(app.message, "changed on disk");
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn arrows_stop_at_line_boundaries() {
+        let mut app = app("ab\ncd", false);
+        app.cursor = Pos::new(0, 2);
+        app.right(false);
+        assert_eq!(app.cursor, Pos::new(0, 2));
+        app.left(false);
+        assert_eq!(app.cursor, Pos::new(0, 1));
+        app.cursor = Pos::new(0, 0);
+        app.left(false);
+        assert_eq!(app.cursor, Pos::new(0, 0));
     }
 
     #[test]
