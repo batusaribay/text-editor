@@ -124,7 +124,7 @@ pub fn draw(app: &mut App, p: &mut Painter, w: u16, h: u16) -> io::Result<()> {
         let visual = &app.layout.lines[line].rows[row];
 
         if app.config.line_numbers && row == 0 {
-            let label = format!("{:>width$}", line + 1, width = app.gutter.saturating_sub(1));
+            let label = format!("{:>width$}", line + 1, width = app.gutter.saturating_sub(2));
             p.put(0, y as u16, &label, theme.line_number)?;
         }
 
@@ -247,16 +247,16 @@ fn draw_bar(app: &App, p: &mut Painter, w: u16, h: u16) -> io::Result<()> {
 
 fn right_zone(app: &App, w: u16) -> String {
     let pos = format!("{}:{}", app.cursor.line + 1, app.cursor.col + 1);
-    let full = format!("{}  {} w  F1 keys ", pos, app.words);
+    let full = format!("{}  {} w  F1 help ", pos, app.words);
     let room = (w as usize) * 2 / 3;
     if UnicodeWidthStr::width(full.as_str()) <= room {
         return full;
     }
-    let short = format!("{pos}  F1 keys ");
+    let short = format!("{pos}  F1 help ");
     if UnicodeWidthStr::width(short.as_str()) <= room {
         return short;
     }
-    "F1 keys ".to_string()
+    "F1 help ".to_string()
 }
 
 fn prompt_size(w: u16) -> (u16, u16) {

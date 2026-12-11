@@ -237,15 +237,15 @@ impl App {
         self.height = h;
         self.text_height = (h as usize).saturating_sub(1).max(1);
         let digits = if self.config.line_numbers {
-            self.buf.lines.len().to_string().len() + 1
+            self.buf.lines.len().to_string().len()
         } else {
             0
         };
-        self.gutter = digits;
-        let avail = (w as usize).saturating_sub(digits).max(1);
+        self.gutter = if digits > 0 { digits + 2 } else { 0 };
+        let avail = (w as usize).saturating_sub(self.gutter).max(1);
         let tw = if self.focus { 80.min(avail) } else { avail };
         self.text_width = tw.max(1);
-        self.text_left = (digits + (avail - self.text_width) / 2) as u16;
+        self.text_left = (self.gutter + (avail - self.text_width) / 2) as u16;
 
         self.ensure_layout();
         self.apply_reveal();
