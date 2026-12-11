@@ -124,8 +124,9 @@ pub fn draw(app: &mut App, p: &mut Painter, w: u16, h: u16) -> io::Result<()> {
         let visual = &app.layout.lines[line].rows[row];
 
         if app.config.line_numbers && row == 0 {
-            let label = format!("{:>width$}", line + 1, width = app.gutter.saturating_sub(2));
-            p.put(0, y as u16, &label, theme.line_number)?;
+            let label = format!("{:>width$}", line + 1, width = app.number_width);
+            let left = app.gutter.saturating_sub(app.number_width + 2);
+            p.put(left as u16, y as u16, &label, theme.line_number)?;
         }
 
         let hits = app.search_hits(line);

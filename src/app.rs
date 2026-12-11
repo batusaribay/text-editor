@@ -93,6 +93,7 @@ pub struct App {
     pub text_width: usize,
     pub text_height: usize,
     pub gutter: usize,
+    pub number_width: usize,
     pub top: usize,
     pub auto_scroll: bool,
 
@@ -201,6 +202,7 @@ impl App {
             text_width: 80,
             text_height: 1,
             gutter: 0,
+            number_width: 0,
             top: 0,
             auto_scroll: true,
             layout: Layout::default(),
@@ -241,7 +243,8 @@ impl App {
         } else {
             0
         };
-        self.gutter = if digits > 0 { digits + 2 } else { 0 };
+        self.number_width = digits;
+        self.gutter = if digits > 0 { digits + 3 } else { 1 };
         let avail = (w as usize).saturating_sub(self.gutter).max(1);
         let tw = if self.focus { 80.min(avail) } else { avail };
         self.text_width = tw.max(1);
@@ -1317,7 +1320,7 @@ mod tests {
     #[test]
     fn vertical_moves_by_visual_row() {
         let mut app = app("aaaa bbbb cccc", false);
-        app.prepare(5, 10);
+        app.prepare(6, 10);
         app.vertical(1, false);
         assert_eq!(app.cursor.line, 0);
         assert_eq!(app.cursor.col, 5);
