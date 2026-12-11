@@ -122,7 +122,7 @@ pub struct App {
     pub caret: Option<(u16, u16)>,
     pub pending_raw: Option<String>,
     pub clipboard: String,
-    last_save: Instant,
+    last_edit: Instant,
     pub state: State,
 }
 
@@ -133,8 +133,16 @@ impl App {
         start_line: Option<usize>,
         markdown: Option<bool>,
         readonly: bool,
+        line_numbers: Option<bool>,
+        autosave: Option<u64>,
     ) -> io::Result<App> {
-        let config = Config::load();
+        let mut config = Config::load();
+        if let Some(value) = line_numbers {
+            config.line_numbers = value;
+        }
+        if let Some(value) = autosave {
+            config.autosave = value;
+        }
         let state = State::load();
         let mut buf = Buffer::new();
         let mut mode = if markdown.unwrap_or(false) {
@@ -219,7 +227,7 @@ impl App {
             caret: None,
             pending_raw: None,
             clipboard: String::new(),
-            last_save: Instant::now(),
+            last_edit: Instant::now(),
             state,
         })
     }
@@ -367,6 +375,7 @@ impl App {
     fn touched(&mut self) {
         self.dirty_words = true;
         self.modified = self.buf.lines != self.saved_lines;
+        self.last_edit = Instant::now();
     }
 
     fn mark_saved(&mut self) {
@@ -723,7 +732,6 @@ impl App {
         match fs::write(&path, self.buf.text()) {
             Ok(_) => {
                 self.mark_saved();
-                self.last_save = Instant::now();
                 self.message = "saved".to_string();
                 self.remember();
             }
@@ -745,7 +753,6 @@ impl App {
                 self.path = Some(path);
                 self.path_label = path_label(self.path.as_deref());
                 self.mark_saved();
-                self.last_save = Instant::now();
                 self.message = "saved".to_string();
                 self.remember();
             }
@@ -1112,10 +1119,10 @@ impl App {
     }
 
     pub fn tick(&mut self) -> bool {
-        if self.config.autosave == 0 || !self.modified || self.path.is_none() {
+        if self.config.autosave == 0 || !self.modified || self.readonly || self.path.is_none() {
             return false;
         }
-        if self.last_save.elapsed() >= Duration::from_secs(self.config.autosave) {
+        if self.last_edit.elapsed() >= Duration::from_secs(self.config.autosave) {
             self.save();
             return true;
         }
@@ -1268,7 +1275,16 @@ mod tests {
     use super::*;
 
     fn app(text: &str, markdown: bool) -> App {
-        let mut app = App::new(None, Some(text.to_string()), None, Some(markdown), false).unwrap();
+        let mut app = App::new(
+            None,
+            Some(text.to_string()),
+            None,
+            Some(markdown),
+            false,
+            Some(false),
+            None,
+        )
+        .unwrap();
         app.prepare(40, 20);
         app
     }
@@ -1396,13 +1412,15 @@ mod tests {
         std::fs::write(&md, "# hi").unwrap();
         std::fs::write(&txt, "hi").unwrap();
 
-        let auto = App::new(Some(md.clone()), None, None, None, false).unwrap();
+        let auto = App::new(Some(md.clone()), None, None, None, false, None, None).unwrap();
         assert_eq!(auto.mode, Mode::Markdown);
-        let forced = App::new(Some(md.clone()), None, None, Some(false), false).unwrap();
+        let forced =
+            App::new(Some(md.clone()), None, None, Some(false), false, None, None).unwrap();
         assert_eq!(forced.mode, Mode::Plain);
-        let plain = App::new(Some(txt.clone()), None, None, None, false).unwrap();
+        let plain = App::new(Some(txt.clone()), None, None, None, false, None, None).unwrap();
         assert_eq!(plain.mode, Mode::Plain);
-        let forced_md = App::new(Some(txt.clone()), None, None, Some(true), false).unwrap();
+        let forced_md =
+            App::new(Some(txt.clone()), None, None, Some(true), false, None, None).unwrap();
         assert_eq!(forced_md.mode, Mode::Markdown);
 
         let _ = std::fs::remove_file(md);
@@ -1447,6 +1465,22 @@ mod tests {
         let mut app = app("hi", false);
         app.quit();
         assert!(!app.running);
+    }
+
+    #[test]
+    fn flags_override_the_config() {
+        let app = App::new(
+            None,
+            Some(String::new()),
+            None,
+            None,
+            false,
+            Some(true),
+            Some(7),
+        )
+        .unwrap();
+        assert!(app.config.line_numbers);
+        assert_eq!(app.config.autosave, 7);
     }
 
     #[test]

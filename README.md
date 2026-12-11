@@ -53,12 +53,15 @@ Arguments:
   [FILE]  File to edit, or - to read stdin
 
 Options:
-  -m, --markdown   Start with markdown rendering on
-  -p, --plain      Start with markdown rendering off
-  -r, --readonly   Open the file without allowing edits
-  -l, --line <N>   Place the cursor on line N
-  -h, --help       Print help
-  -V, --version    Print version
+  -m, --markdown         Start with markdown rendering on
+  -p, --plain            Start with markdown rendering off
+      --line-numbers     Show source line numbers
+      --no-line-numbers  Hide source line numbers
+  -r, --readonly         Open the file without allowing edits
+      --autosave <N>     Save after N seconds without typing, 0 disables
+  -l, --line <N>         Place the cursor on line N
+  -h, --help             Print help
+  -V, --version          Print version
 ```
 
 ```bash
@@ -74,10 +77,13 @@ printf 'piped text\n' | text-editor -
 `~/.config/text-editor/config.toml`
 
 ```toml
-line-numbers = false
+line-numbers = true
 autosave = 0
 tab-width = 4
 ```
+
+Every flag overrides the config for that session, and nothing a flag changes is
+written back to the config.
 
 ## Installation
 

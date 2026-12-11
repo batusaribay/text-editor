@@ -21,7 +21,7 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Config {
         Config {
-            line_numbers: false,
+            line_numbers: true,
             autosave: 0,
             tab_width: 4,
         }
@@ -64,7 +64,7 @@ impl Config {
 # text-editor configuration, every key is optional.
 
 # show source line numbers in a gutter
-line-numbers = false
+line-numbers = true
 
 # save automatically after this many seconds of inactivity, 0 disables it
 autosave = 0

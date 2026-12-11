@@ -33,6 +33,8 @@ struct Opts {
     markdown: bool,
     plain: bool,
     readonly: bool,
+    line_numbers: Option<bool>,
+    autosave: Option<u64>,
 }
 
 enum Parsed {
@@ -75,6 +77,8 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Parsed, String> {
         markdown: false,
         plain: false,
         readonly: false,
+        line_numbers: None,
+        autosave: None,
     };
     let mut args = args.peekable();
     let mut positional_only = false;
@@ -100,6 +104,31 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Parsed, String> {
                 "-m" | "--markdown" => opts.markdown = true,
                 "-p" | "--plain" => opts.plain = true,
                 "-r" | "--readonly" => opts.readonly = true,
+                "--line-numbers" => {
+                    if opts.line_numbers == Some(false) {
+                        return Err(
+                            "--line-numbers and --no-line-numbers cannot be used together"
+                                .to_string(),
+                        );
+                    }
+                    opts.line_numbers = Some(true);
+                }
+                "--no-line-numbers" => {
+                    if opts.line_numbers == Some(true) {
+                        return Err(
+                            "--line-numbers and --no-line-numbers cannot be used together"
+                                .to_string(),
+                        );
+                    }
+                    opts.line_numbers = Some(false);
+                }
+                "--autosave" => {
+                    let v = value("--autosave")?;
+                    let n: u64 = v
+                        .parse()
+                        .map_err(|_| format!("invalid autosave value: {v}"))?;
+                    opts.autosave = Some(n);
+                }
                 "-l" | "--line" => {
                     let v = value("--line")?;
                     let n: usize = v.parse().map_err(|_| format!("invalid line number: {v}"))?;
@@ -132,12 +161,15 @@ fn print_help() {
     println!("  [FILE]  File to edit, or - to read stdin");
     println!();
     println!("Options:");
-    println!("  -m, --markdown   Start with markdown rendering on");
-    println!("  -p, --plain      Start with markdown rendering off");
-    println!("  -r, --readonly   Open the file without allowing edits");
-    println!("  -l, --line <N>   Place the cursor on line N");
-    println!("  -h, --help       Print help");
-    println!("  -V, --version    Print version");
+    println!("  -m, --markdown         Start with markdown rendering on");
+    println!("  -p, --plain            Start with markdown rendering off");
+    println!("      --line-numbers     Show source line numbers");
+    println!("      --no-line-numbers  Hide source line numbers");
+    println!("  -r, --readonly         Open the file without allowing edits");
+    println!("      --autosave <N>     Save after N seconds without typing, 0 disables");
+    println!("  -l, --line <N>         Place the cursor on line N");
+    println!("  -h, --help             Print help");
+    println!("  -V, --version          Print version");
 }
 
 fn run(opts: Opts) -> io::Result<()> {
@@ -166,7 +198,15 @@ fn run(opts: Opts) -> io::Result<()> {
         None
     };
 
-    let mut app = App::new(path, initial, opts.line, mode, opts.readonly)?;
+    let mut app = App::new(
+        path,
+        initial,
+        opts.line,
+        mode,
+        opts.readonly,
+        opts.line_numbers,
+        opts.autosave,
+    )?;
     let mut painter = Painter::new();
 
     terminal::enable_raw_mode()?;
