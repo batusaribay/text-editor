@@ -117,7 +117,8 @@ impl<'a> MarkdownRenderer<'a> {
         if let Some(level) = heading_level(rest) {
             let style = if level == 1 { t.h1 } else { t.heading };
             let start = (indent + level + 1).min(chars.len());
-            return inline(chars, start, chars.len(), style, t, tab);
+            let end = heading_end(chars, start);
+            return inline(chars, start, end, style, t, tab, 0);
         }
 
         if rest.first() == Some(&'>') {
@@ -128,7 +129,7 @@ impl<'a> MarkdownRenderer<'a> {
                 out.push(glyph(' ', start, t.quote));
                 start += 1;
             }
-            out.extend(inline(chars, start, chars.len(), t.quote, t, tab));
+            out.extend(inline(chars, start, chars.len(), t.quote, t, tab, 0));
             return out;
         }
 
@@ -168,23 +169,30 @@ impl<'a> MarkdownRenderer<'a> {
                 base,
                 t,
                 tab,
+                0,
             ));
             return out;
         }
 
         if rest.contains(&'|') {
             let mut out = Vec::with_capacity(chars.len());
+            let mut start = 0;
             for (i, &c) in chars.iter().enumerate() {
                 if c == '|' {
+                    if start < i {
+                        out.extend(inline(chars, start, i, Style::PLAIN, t, tab, 0));
+                    }
                     out.push(glyph('|', i, t.marker));
-                } else {
-                    push_char(&mut out, c, i, Style::PLAIN, tab);
+                    start = i + 1;
                 }
+            }
+            if start < chars.len() {
+                out.extend(inline(chars, start, chars.len(), Style::PLAIN, t, tab, 0));
             }
             return out;
         }
 
-        inline(chars, 0, chars.len(), Style::PLAIN, t, tab)
+        inline(chars, 0, chars.len(), Style::PLAIN, t, tab, 0)
     }
 }
 
@@ -281,8 +289,10 @@ fn find_run(chars: &[char], from: usize, to: usize, needle: char, n: usize) -> O
     let mut i = from;
     while i + n <= to {
         if chars[i] == needle && (1..n).all(|k| chars[i + k] == needle) {
-            // For a single marker refuse to match the start of a longer run.
-            if n == 1 && i + 1 < to && chars[i + 1] == needle {
+            // For a single marker refuse to match any part of a longer run.
+            if n == 1
+                && ((i + 1 < to && chars[i + 1] == needle) || (i > 0 && chars[i - 1] == needle))
+            {
                 i += 1;
                 continue;
             }
@@ -293,6 +303,8 @@ fn find_run(chars: &[char], from: usize, to: usize, needle: char, n: usize) -> O
     None
 }
 
+const MAX_DEPTH: usize = 6;
+
 fn inline(
     chars: &[char],
     from: usize,
@@ -300,8 +312,13 @@ fn inline(
     base: Style,
     t: &Theme,
     tab: usize,
+    depth: usize,
 ) -> Vec<Glyph> {
     let mut out = Vec::with_capacity(to.saturating_sub(from));
+    if depth > MAX_DEPTH {
+        push_range(&mut out, chars, from, to, base, tab);
+        return out;
+    }
     let mut i = from;
     while i < to {
         let c = chars[i];
@@ -321,20 +338,25 @@ fn inline(
             continue;
         }
         if c == '*' || c == '_' {
-            let dbl = i + 1 < to && chars[i + 1] == c;
-            let n = if dbl { 2 } else { 1 };
+            let run = chars[i..to].iter().take_while(|x| **x == c).count().min(3);
+            // An underscore inside a word is literal, so x86_64 stays intact.
+            let opens = c != '_' || i == from || !chars[i - 1].is_alphanumeric();
+            let after = chars.get(i + run).copied().unwrap_or(' ');
             // An opening marker cannot be followed by whitespace.
-            if i + n < to && chars[i + n] != ' ' && chars[i + n] != '\t' {
-                if let Some(j) = find_run(chars, i + n, to, c, n) {
+            if opens && after != ' ' && after != '\t' {
+                if let Some(j) = find_run(chars, i + run, to, c, run) {
+                    let closes = c != '_' || j + run >= to || !chars[j + run].is_alphanumeric();
                     // A closing marker cannot be preceded by whitespace.
-                    if j > i + n && chars[j - 1] != ' ' && chars[j - 1] != '\t' {
-                        let style = if dbl {
-                            base.patch(t.bold)
-                        } else {
-                            base.patch(t.italic)
-                        };
-                        push_range(&mut out, chars, i + n, j, style, tab);
-                        i = j + n;
+                    if closes && j > i + run && chars[j - 1] != ' ' && chars[j - 1] != '\t' {
+                        let mut style = base;
+                        if run >= 2 {
+                            style = style.patch(t.bold);
+                        }
+                        if run == 1 || run >= 3 {
+                            style = style.patch(t.italic);
+                        }
+                        out.extend(inline(chars, i + run, j, style, t, tab, depth + 1));
+                        i = j + run;
                         continue;
                     }
                 }
@@ -345,13 +367,21 @@ fn inline(
         }
         if c == '~' && i + 1 < to && chars[i + 1] == '~' {
             if let Some(j) = find_run(chars, i + 2, to, '~', 2) {
-                push_range(&mut out, chars, i + 2, j, base.patch(t.strike), tab);
+                out.extend(inline(
+                    chars,
+                    i + 2,
+                    j,
+                    base.patch(t.strike),
+                    t,
+                    tab,
+                    depth + 1,
+                ));
                 i = j + 2;
                 continue;
             }
         }
         if c == '[' || (c == '!' && i + 1 < to && chars[i + 1] == '[') {
-            if let Some(next) = link(&mut out, chars, i, to, base, t, tab) {
+            if let Some(next) = link(&mut out, chars, i, to, base, t, tab, depth) {
                 i = next;
                 continue;
             }
@@ -362,6 +392,7 @@ fn inline(
     out
 }
 
+#[allow(clippy::too_many_arguments)]
 fn link(
     out: &mut Vec<Glyph>,
     chars: &[char],
@@ -370,6 +401,7 @@ fn link(
     base: Style,
     t: &Theme,
     tab: usize,
+    depth: usize,
 ) -> Option<usize> {
     let image = chars[i] == '!';
     let open = if image { i + 1 } else { i };
@@ -380,14 +412,56 @@ fn link(
     if close + 1 >= to || chars[close + 1] != '(' {
         return None;
     }
-    let end = find_char(chars, close + 2, to, ')')?;
+    let end = find_link_end(chars, close + 2, to)?;
     let style = if image {
         base.patch(t.image)
     } else {
         base.patch(t.link)
     };
-    push_range(out, chars, open + 1, close, style, tab);
+    if open + 1 < close {
+        out.extend(inline(chars, open + 1, close, style, t, tab, depth + 1));
+    }
     Some(end + 1)
+}
+
+/// Position of the closing parenthesis of a link destination, allowing
+/// balanced pairs as in https://en.wikipedia.org/wiki/Foo_(bar).
+fn find_link_end(chars: &[char], from: usize, to: usize) -> Option<usize> {
+    let mut depth = 0;
+    for (i, &c) in chars.iter().enumerate().take(to).skip(from) {
+        match c {
+            '(' => depth += 1,
+            ')' => {
+                if depth == 0 {
+                    return Some(i);
+                }
+                depth -= 1;
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// End of an ATX heading, dropping a closing run of hashes.
+fn heading_end(chars: &[char], start: usize) -> usize {
+    let mut end = chars.len();
+    let mut k = end;
+    while k > start && chars[k - 1] == '#' {
+        k -= 1;
+    }
+    if k < end {
+        if k == start {
+            return start;
+        }
+        if chars[k - 1] == ' ' {
+            end = k - 1;
+            while end > start && chars[end - 1] == ' ' {
+                end -= 1;
+            }
+        }
+    }
+    end
 }
 
 #[cfg(test)]
@@ -468,6 +542,57 @@ mod tests {
         r.line(0, &fence);
         let out: String = r.line(1, &code).iter().map(|g| g.ch).collect();
         assert_eq!(out, "let x = **1**;");
+    }
+
+    #[test]
+    fn underscores_inside_words_stay_literal() {
+        assert_eq!(
+            render("linux-x86_64, windows-x86_64", 99, true),
+            "linux-x86_64, windows-x86_64"
+        );
+        assert_eq!(render("my_file_name.md", 99, true), "my_file_name.md");
+    }
+
+    #[test]
+    fn underscore_emphasis_still_works() {
+        assert_eq!(render("a _word_ here", 99, true), "a word here");
+        assert_eq!(render("__bold__", 99, true), "bold");
+    }
+
+    #[test]
+    fn triple_emphasis_is_bold_and_italic() {
+        assert_eq!(render("***both***", 99, true), "both");
+    }
+
+    #[test]
+    fn emphasis_nests() {
+        assert_eq!(render("**bold *italic* end**", 99, true), "bold italic end");
+        assert_eq!(render("*italic **bold** end*", 99, true), "italic bold end");
+    }
+
+    #[test]
+    fn heading_drops_closing_hashes() {
+        assert_eq!(render("## Title ##", 99, true), "Title");
+        assert_eq!(render("# Title #", 99, true), "Title");
+        assert_eq!(render("## C#", 99, true), "C#");
+    }
+
+    #[test]
+    fn link_text_is_parsed() {
+        assert_eq!(
+            render("[**bold** text](https://x.y)", 99, true),
+            "bold text"
+        );
+    }
+
+    #[test]
+    fn link_urls_may_contain_parentheses() {
+        assert_eq!(render("[wiki](https://x.y/a_(b))", 99, true), "wiki");
+    }
+
+    #[test]
+    fn table_cells_keep_emphasis() {
+        assert_eq!(render("| **a** | b |", 99, true), "| a | b |");
     }
 
     #[test]
