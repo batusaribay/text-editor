@@ -25,6 +25,7 @@ pub enum Mode {
 pub enum PromptKind {
     Open,
     SaveAs,
+    Rename,
     Find,
 }
 
@@ -73,6 +74,121 @@ impl Prompt {
     }
 }
 
+pub struct Replace {
+    pub find: String,
+    pub replace: String,
+    pub cursors: [usize; 2],
+    pub field: usize,
+}
+
+impl Replace {
+    fn new(find: String) -> Replace {
+        let field = if find.is_empty() { 0 } else { 1 };
+        let cursor = find.chars().count();
+        Replace {
+            find,
+            replace: String::new(),
+            cursors: [cursor, 0],
+            field,
+        }
+    }
+
+    fn insert(&mut self, ch: char) {
+        let field = self.field;
+        let cursor = self.cursors[field];
+        let text = if field == 0 {
+            &mut self.find
+        } else {
+            &mut self.replace
+        };
+        let at = byte_index(text, cursor);
+        text.insert(at, ch);
+        self.cursors[field] += 1;
+    }
+
+    fn backspace(&mut self) {
+        let field = self.field;
+        let cursor = self.cursors[field];
+        if cursor == 0 {
+            return;
+        }
+        let text = if field == 0 {
+            &mut self.find
+        } else {
+            &mut self.replace
+        };
+        let end = byte_index(text, cursor);
+        let start = byte_index(text, cursor - 1);
+        text.replace_range(start..end, "");
+        self.cursors[field] -= 1;
+    }
+
+    fn delete(&mut self) {
+        let field = self.field;
+        let cursor = self.cursors[field];
+        let text = if field == 0 {
+            &mut self.find
+        } else {
+            &mut self.replace
+        };
+        if cursor >= text.chars().count() {
+            return;
+        }
+        let start = byte_index(text, cursor);
+        let end = byte_index(text, cursor + 1);
+        text.replace_range(start..end, "");
+    }
+
+    fn left(&mut self) {
+        let field = self.field;
+        self.cursors[field] = self.cursors[field].saturating_sub(1);
+    }
+
+    fn right(&mut self) {
+        let field = self.field;
+        let len = if field == 0 {
+            self.find.chars().count()
+        } else {
+            self.replace.chars().count()
+        };
+        self.cursors[field] = (self.cursors[field] + 1).min(len);
+    }
+
+    fn home(&mut self) {
+        self.cursors[self.field] = 0;
+    }
+
+    fn end(&mut self) {
+        let field = self.field;
+        let len = if field == 0 {
+            self.find.chars().count()
+        } else {
+            self.replace.chars().count()
+        };
+        self.cursors[field] = len;
+    }
+
+    fn clear(&mut self) {
+        let field = self.field;
+        if field == 0 {
+            self.find.clear();
+        } else {
+            self.replace.clear();
+        }
+        self.cursors[field] = 0;
+    }
+
+    fn switch(&mut self) {
+        self.field = 1 - self.field;
+    }
+}
+
+fn byte_index(text: &str, char_idx: usize) -> usize {
+    text.char_indices()
+        .nth(char_idx)
+        .map_or(text.len(), |(i, _)| i)
+}
+
 struct Snapshot {
     lines: Vec<Vec<char>>,
     cursor: Pos,
@@ -110,6 +226,7 @@ pub struct App {
     typing: bool,
 
     pub prompt: Option<Prompt>,
+    pub replace: Option<Replace>,
     pub picker: Option<Picker>,
     picker_root: PathBuf,
     picker_all: bool,
@@ -224,6 +341,7 @@ impl App {
             redo: Vec::new(),
             typing: false,
             prompt: None,
+            replace: None,
             picker: None,
             picker_root,
             picker_all: false,
@@ -525,6 +643,69 @@ impl App {
         self.touched();
     }
 
+    pub fn delete_line(&mut self) {
+        if self.refuse_readonly() {
+            return;
+        }
+        let (start, end) = match self.selection() {
+            Some((a, b)) => {
+                // A selection that ends at the start of a line does not touch
+                // that line, so leave it alone.
+                let end = if b.line > a.line && b.col == 0 {
+                    b.line - 1
+                } else {
+                    b.line
+                };
+                (a.line, end)
+            }
+            None => (self.cursor.line, self.cursor.line),
+        };
+        self.begin_edit();
+        self.cursor = self.buf.delete_lines(start, end);
+        self.anchor = None;
+        self.touched();
+    }
+
+    pub fn delete_word_back(&mut self) {
+        if self.refuse_readonly() {
+            return;
+        }
+        if self.selection().is_some() {
+            self.begin_edit();
+            self.delete_selection();
+            self.touched();
+            return;
+        }
+        let from = self.buf.prev_word(self.cursor);
+        if from == self.cursor {
+            return;
+        }
+        self.begin_edit();
+        self.cursor = self.buf.delete_range(from, self.cursor);
+        self.anchor = None;
+        self.touched();
+    }
+
+    pub fn delete_word_forward(&mut self) {
+        if self.refuse_readonly() {
+            return;
+        }
+        if self.selection().is_some() {
+            self.begin_edit();
+            self.delete_selection();
+            self.touched();
+            return;
+        }
+        let to = self.buf.next_word(self.cursor);
+        if to == self.cursor {
+            return;
+        }
+        self.begin_edit();
+        self.cursor = self.buf.delete_range(self.cursor, to);
+        self.anchor = None;
+        self.touched();
+    }
+
     fn visual_col(&self) -> usize {
         self.layout.row_of(self.cursor.line, self.cursor.col).1
     }
@@ -737,7 +918,7 @@ impl App {
             self.prompt = Some(Prompt::new(PromptKind::SaveAs, String::new()));
             return;
         };
-        match fs::write(&path, self.buf.text()) {
+        match fs::write(&path, self.buf.file_text()) {
             Ok(_) => {
                 self.mark_saved();
                 self.disk = stamp(&path);
@@ -759,7 +940,7 @@ impl App {
             self.flash("read-only");
             return;
         }
-        match fs::write(&path, self.buf.text()) {
+        match fs::write(&path, self.buf.file_text()) {
             Ok(_) => {
                 self.path = Some(path);
                 self.path_label = path_label(self.path.as_deref());
@@ -771,6 +952,87 @@ impl App {
                 self.state.save();
             }
             Err(e) => self.flash(format!("save failed: {e}")),
+        }
+    }
+
+    pub fn rename_prompt(&mut self) {
+        if self.readonly {
+            self.flash("read-only");
+            return;
+        }
+        let Some(path) = &self.path else {
+            self.prompt = Some(Prompt::new(PromptKind::SaveAs, String::new()));
+            return;
+        };
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.to_string_lossy().into_owned());
+        self.prompt = Some(Prompt::new(PromptKind::Rename, name));
+    }
+
+    fn rename(&mut self, raw: &str) {
+        if self.readonly {
+            self.flash("read-only");
+            return;
+        }
+        let Some(old) = self.path.clone() else {
+            self.prompt = Some(Prompt::new(PromptKind::SaveAs, String::new()));
+            return;
+        };
+        let raw = raw.trim();
+        if raw.is_empty() {
+            return;
+        }
+        let typed = expand_path(raw);
+        let parent = old.parent().unwrap_or_else(|| Path::new("."));
+        let new = if typed.is_absolute() {
+            typed
+        } else {
+            parent.join(typed)
+        };
+        let same = match (fs::canonicalize(&new), fs::canonicalize(&old)) {
+            (Ok(a), Ok(b)) => a == b,
+            _ => false,
+        };
+        if same {
+            if self.modified {
+                self.save();
+            } else {
+                self.flash("same name");
+            }
+            return;
+        }
+        if new.exists() {
+            self.flash("file exists");
+            return;
+        }
+        match fs::write(&new, self.buf.file_text()) {
+            Ok(_) => {
+                let removed = match fs::remove_file(&old) {
+                    Ok(()) => Ok(()),
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+                    Err(e) => Err(e),
+                };
+                self.state.remove(&old);
+                self.path = Some(new.clone());
+                self.path_label = path_label(self.path.as_deref());
+                let abs = fs::canonicalize(&new).unwrap_or_else(|_| new.clone());
+                if !abs.starts_with(&self.picker_root) {
+                    if let Some(parent) = abs.parent() {
+                        self.picker_root = parent.to_path_buf();
+                    }
+                }
+                self.mark_saved();
+                self.disk = stamp(&new);
+                self.disk_notified = false;
+                self.remember();
+                match removed {
+                    Ok(()) => self.flash("renamed"),
+                    Err(e) => self.flash(format!("renamed, but could not remove old file: {e}")),
+                }
+            }
+            Err(e) => self.flash(format!("rename failed: {e}")),
         }
     }
 
@@ -945,6 +1207,147 @@ impl App {
         }
     }
 
+    pub fn replace_prompt(&mut self) {
+        if self.readonly {
+            self.flash("read-only");
+            return;
+        }
+        let mut find = self.search.clone().unwrap_or_default();
+        if let Some((a, b)) = self.selection() {
+            if a.line == b.line {
+                let text = self.buf.slice(a, b);
+                if !text.is_empty() {
+                    find = text;
+                    self.cursor = a;
+                    self.anchor = None;
+                }
+            }
+        }
+        self.search = if find.is_empty() {
+            None
+        } else {
+            Some(find.clone())
+        };
+        self.replace = Some(Replace::new(find));
+    }
+
+    fn replace_key(&mut self, k: KeyEvent) {
+        let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = k.modifiers.contains(KeyModifiers::ALT);
+        match k.code {
+            KeyCode::Esc => {
+                self.sync_replace_search();
+                self.replace = None;
+            }
+            KeyCode::Enter => self.replace_next(),
+            KeyCode::Tab | KeyCode::BackTab => {
+                if let Some(r) = self.replace.as_mut() {
+                    r.switch();
+                }
+            }
+            KeyCode::Char('a') if ctrl => self.replace_all(),
+            _ => {
+                let Some(r) = self.replace.as_mut() else {
+                    return;
+                };
+                match k.code {
+                    KeyCode::Char('u') if ctrl => r.clear(),
+                    KeyCode::Backspace => r.backspace(),
+                    KeyCode::Delete => r.delete(),
+                    KeyCode::Left => r.left(),
+                    KeyCode::Right => r.right(),
+                    KeyCode::Home => r.home(),
+                    KeyCode::End => r.end(),
+                    KeyCode::Char(c) if !ctrl && !alt => r.insert(c),
+                    _ => {}
+                }
+                self.sync_replace_search();
+            }
+        }
+    }
+
+    fn sync_replace_search(&mut self) {
+        if let Some(r) = &self.replace {
+            if r.field == 0 {
+                self.search = if r.find.is_empty() {
+                    None
+                } else {
+                    Some(r.find.clone())
+                };
+            }
+        }
+    }
+
+    fn next_match(&self, pat: &[char]) -> Option<(usize, usize, usize)> {
+        let mut line = self.cursor.line;
+        let mut from = self.cursor.col;
+        while line < self.buf.lines.len() {
+            if let Some(start) = find_from(&self.buf.lines[line], pat, from) {
+                return Some((line, start, start + pat.len()));
+            }
+            line += 1;
+            from = 0;
+        }
+        None
+    }
+
+    fn replace_next(&mut self) {
+        if self.refuse_readonly() {
+            return;
+        }
+        let Some(r) = self.replace.as_ref() else {
+            return;
+        };
+        if r.find.is_empty() {
+            self.flash("nothing to find");
+            return;
+        }
+        let pat: Vec<char> = r.find.chars().collect();
+        let rep: Vec<char> = r.replace.chars().collect();
+        let Some((line, start, end)) = self.next_match(&pat) else {
+            self.flash("no more matches");
+            return;
+        };
+        self.begin_edit();
+        self.buf.lines[line].splice(start..end, rep.iter().copied());
+        self.cursor = Pos::new(line, start + rep.len());
+        self.anchor = None;
+        self.touched();
+        self.flash("replaced");
+    }
+
+    fn replace_all(&mut self) {
+        if self.refuse_readonly() {
+            return;
+        }
+        let Some(r) = self.replace.as_ref() else {
+            return;
+        };
+        if r.find.is_empty() {
+            self.flash("nothing to find");
+            return;
+        }
+        let pat: Vec<char> = r.find.chars().collect();
+        let rep: Vec<char> = r.replace.chars().collect();
+        let mut lines = Vec::with_capacity(self.buf.lines.len());
+        let mut total = 0;
+        for line in &self.buf.lines {
+            let (new, count) = replace_in_line(line, &pat, &rep);
+            total += count;
+            lines.push(new);
+        }
+        if total == 0 {
+            self.flash("no matches");
+            return;
+        }
+        self.begin_edit();
+        self.buf.lines = lines;
+        self.cursor = self.buf.clamp(self.cursor);
+        self.anchor = None;
+        self.touched();
+        self.flash(format!("{total} replaced"));
+    }
+
     pub fn search_hits(&self, line: usize) -> Vec<(usize, usize)> {
         let Some(query) = &self.search else {
             return Vec::new();
@@ -1082,6 +1485,7 @@ impl App {
                 match prompt.kind {
                     PromptKind::Open => self.open_file(&prompt.text),
                     PromptKind::SaveAs => self.save_as(&prompt.text),
+                    PromptKind::Rename => self.rename(&prompt.text),
                     PromptKind::Find => {
                         self.search = Some(prompt.text);
                         self.find(true);
@@ -1128,6 +1532,11 @@ impl App {
             self.quit_key(k);
             return;
         }
+        if self.replace.is_some() {
+            self.message.clear();
+            self.replace_key(k);
+            return;
+        }
         if self.prompt.is_some() {
             self.message.clear();
             self.prompt_key(k);
@@ -1157,6 +1566,7 @@ impl App {
                 self.prompt = Some(Prompt::new(PromptKind::Open, start));
             }
             KeyCode::Char('f') if ctrl => self.find_prompt(),
+            KeyCode::Char('h') if ctrl => self.replace_prompt(),
             KeyCode::Char('z') if ctrl => {
                 if shift {
                     self.redo();
@@ -1177,6 +1587,7 @@ impl App {
             KeyCode::F(1) => self.help = true,
             KeyCode::F(2) => self.toggle_mode(),
             KeyCode::F(3) => self.find(!shift),
+            KeyCode::F(6) => self.rename_prompt(),
             KeyCode::Esc => {
                 self.anchor = None;
                 self.goal = None;
@@ -1184,6 +1595,9 @@ impl App {
             KeyCode::Enter => self.newline(),
             KeyCode::Tab => self.tab(),
             KeyCode::BackTab => self.outdent(),
+            KeyCode::Char('k') if ctrl => self.delete_line(),
+            KeyCode::Backspace if ctrl || alt => self.delete_word_back(),
+            KeyCode::Delete if ctrl || alt => self.delete_word_forward(),
             KeyCode::Backspace => self.backspace(),
             KeyCode::Delete => self.delete_forward(),
             KeyCode::Left if ctrl => {
@@ -1230,7 +1644,7 @@ impl App {
             self.picker_mouse(m);
             return;
         }
-        if self.help || self.quit_confirm || self.prompt.is_some() {
+        if self.help || self.quit_confirm || self.prompt.is_some() || self.replace.is_some() {
             return;
         }
         let max_top = self.layout.total.saturating_sub(self.text_height);
@@ -1332,6 +1746,9 @@ impl App {
             self.invalidate();
             self.flash("reloaded");
             redraw = true;
+        } else if fresh.crlf != self.buf.crlf {
+            self.buf.crlf = fresh.crlf;
+            redraw = true;
         }
         self.disk = Some(current);
         self.disk_notified = false;
@@ -1360,6 +1777,50 @@ fn find_in_line(line: &[char], pat: &[char]) -> Vec<usize> {
         i += 1;
     }
     hits
+}
+
+fn find_from(line: &[char], pat: &[char], from: usize) -> Option<usize> {
+    if pat.is_empty() || line.len() < pat.len() {
+        return None;
+    }
+    let mut i = from.min(line.len());
+    while i + pat.len() <= line.len() {
+        if line[i..i + pat.len()]
+            .iter()
+            .zip(pat)
+            .all(|(a, b)| a.eq_ignore_ascii_case(b))
+        {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Replace non-overlapping matches in one line, case-insensitively.
+fn replace_in_line(line: &[char], pat: &[char], rep: &[char]) -> (Vec<char>, usize) {
+    if pat.is_empty() {
+        return (line.to_vec(), 0);
+    }
+    let mut out = Vec::with_capacity(line.len());
+    let mut count = 0;
+    let mut i = 0;
+    while i < line.len() {
+        if i + pat.len() <= line.len()
+            && line[i..i + pat.len()]
+                .iter()
+                .zip(pat)
+                .all(|(a, b)| a.eq_ignore_ascii_case(b))
+        {
+            out.extend_from_slice(rep);
+            count += 1;
+            i += pat.len();
+        } else {
+            out.push(line[i]);
+            i += 1;
+        }
+    }
+    (out, count)
 }
 
 /// Prefix to insert after a newline inside a markdown list, and where the
@@ -1533,6 +1994,13 @@ mod tests {
         app
     }
 
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("te-{}-{}", std::process::id(), name));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
     #[test]
     fn typing_run_is_one_undo_step() {
         let mut app = app("", false);
@@ -1682,6 +2150,59 @@ mod tests {
     }
 
     #[test]
+    fn ctrl_k_deletes_the_current_line() {
+        let mut app = app("one\ntwo\nthree", false);
+        app.cursor = Pos::new(1, 1);
+        app.on_key(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL));
+        assert_eq!(app.buf.text(), "one\nthree");
+        assert_eq!(app.cursor, Pos::new(1, 0));
+        app.undo();
+        assert_eq!(app.buf.text(), "one\ntwo\nthree");
+    }
+
+    #[test]
+    fn ctrl_k_deletes_selected_lines() {
+        let mut app = app("one\ntwo\nthree", false);
+        app.anchor = Some(Pos::new(0, 1));
+        app.cursor = Pos::new(1, 1);
+        app.on_key(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL));
+        assert_eq!(app.buf.text(), "three");
+        assert_eq!(app.cursor, Pos::new(0, 0));
+    }
+
+    #[test]
+    fn selection_ending_at_a_line_start_keeps_that_line() {
+        let mut app = app("one\ntwo\nthree", false);
+        app.anchor = Some(Pos::new(0, 1));
+        app.cursor = Pos::new(1, 0);
+        app.on_key(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL));
+        assert_eq!(app.buf.text(), "two\nthree");
+    }
+
+    #[test]
+    fn ctrl_backspace_deletes_the_previous_word() {
+        let mut app = app("hello world", false);
+        app.cursor = app.buf.last_pos();
+        app.on_key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::CONTROL));
+        assert_eq!(app.buf.text(), "hello ");
+    }
+
+    #[test]
+    fn alt_backspace_deletes_the_previous_word() {
+        let mut app = app("hello world", false);
+        app.cursor = app.buf.last_pos();
+        app.on_key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::ALT));
+        assert_eq!(app.buf.text(), "hello ");
+    }
+
+    #[test]
+    fn ctrl_delete_deletes_the_next_word() {
+        let mut app = app("hello world", false);
+        app.on_key(KeyEvent::new(KeyCode::Delete, KeyModifiers::CONTROL));
+        assert_eq!(app.buf.text(), "world");
+    }
+
+    #[test]
     fn undo_back_to_saved_text_clears_modified() {
         let mut app = app("hi", false);
         app.cursor = app.buf.last_pos();
@@ -1715,6 +2236,274 @@ mod tests {
         assert_eq!(app.buf.text(), "fresh");
         assert_eq!(app.path.as_deref(), Some(path.as_path()));
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn f6_opens_a_rename_prompt_with_the_file_name() {
+        let dir = temp_dir("rename-prompt");
+        let old = dir.join("old.md");
+        std::fs::write(&old, "hello").unwrap();
+        let mut app = App::new(
+            Some(old.clone()),
+            None,
+            None,
+            None,
+            false,
+            Some(false),
+            None,
+        )
+        .unwrap();
+        app.on_key(KeyEvent::new(KeyCode::F(6), KeyModifiers::NONE));
+        let prompt = app.prompt.as_ref().unwrap();
+        assert_eq!(prompt.kind, PromptKind::Rename);
+        assert_eq!(prompt.text, "old.md");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn rename_moves_the_file_and_the_buffer() {
+        let dir = temp_dir("rename-clean");
+        let old = dir.join("old.md");
+        let new = dir.join("new.md");
+        std::fs::write(&old, "hello").unwrap();
+        let mut app = App::new(
+            Some(old.clone()),
+            None,
+            None,
+            None,
+            false,
+            Some(false),
+            None,
+        )
+        .unwrap();
+        app.rename("new.md");
+        assert_eq!(app.path.as_deref(), Some(new.as_path()));
+        assert_eq!(std::fs::read_to_string(&new).unwrap(), "hello");
+        assert!(!old.exists());
+        assert!(!app.modified);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn rename_moves_unsaved_edits_to_the_new_file() {
+        let dir = temp_dir("rename-edits");
+        let old = dir.join("old.md");
+        let new = dir.join("new.md");
+        std::fs::write(&old, "hello").unwrap();
+        let mut app = App::new(
+            Some(old.clone()),
+            None,
+            None,
+            None,
+            false,
+            Some(false),
+            None,
+        )
+        .unwrap();
+        app.insert_char('!');
+        app.rename("new.md");
+        assert_eq!(std::fs::read_to_string(&new).unwrap(), "!hello");
+        assert!(!old.exists());
+        assert!(!app.modified);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn rename_resolves_relative_paths_against_the_file_folder() {
+        let dir = temp_dir("rename-sub");
+        let old = dir.join("old.md");
+        let new = dir.join("sub").join("new.md");
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(&old, "hello").unwrap();
+        let mut app = App::new(
+            Some(old.clone()),
+            None,
+            None,
+            None,
+            false,
+            Some(false),
+            None,
+        )
+        .unwrap();
+        app.rename("sub/new.md");
+        assert_eq!(app.path.as_deref(), Some(new.as_path()));
+        assert!(new.exists());
+        assert!(!old.exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn rename_refuses_an_existing_destination() {
+        let dir = temp_dir("rename-exists");
+        let old = dir.join("old.md");
+        let other = dir.join("other.md");
+        std::fs::write(&old, "old").unwrap();
+        std::fs::write(&other, "keep").unwrap();
+        let mut app = App::new(
+            Some(old.clone()),
+            None,
+            None,
+            None,
+            false,
+            Some(false),
+            None,
+        )
+        .unwrap();
+        app.rename("other.md");
+        assert_eq!(app.path.as_deref(), Some(old.as_path()));
+        assert!(old.exists());
+        assert_eq!(std::fs::read_to_string(&other).unwrap(), "keep");
+        assert_eq!(app.message, "file exists");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn rename_refuses_readonly_files() {
+        let dir = temp_dir("rename-readonly");
+        let old = dir.join("old.md");
+        std::fs::write(&old, "hello").unwrap();
+        let mut app =
+            App::new(Some(old.clone()), None, None, None, true, Some(false), None).unwrap();
+        app.on_key(KeyEvent::new(KeyCode::F(6), KeyModifiers::NONE));
+        assert!(app.prompt.is_none());
+        assert_eq!(app.message, "read-only");
+        app.rename("new.md");
+        assert!(old.exists());
+        assert!(!dir.join("new.md").exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn rename_without_a_path_opens_save_as() {
+        let mut app = app("hello", false);
+        app.on_key(KeyEvent::new(KeyCode::F(6), KeyModifiers::NONE));
+        assert_eq!(app.prompt.as_ref().unwrap().kind, PromptKind::SaveAs);
+    }
+
+    #[test]
+    fn rename_to_the_same_name_saves_in_place() {
+        let dir = temp_dir("rename-same");
+        let old = dir.join("old.md");
+        std::fs::write(&old, "hello").unwrap();
+        let mut app = App::new(
+            Some(old.clone()),
+            None,
+            None,
+            None,
+            false,
+            Some(false),
+            None,
+        )
+        .unwrap();
+        app.insert_char('!');
+        app.rename("old.md");
+        assert_eq!(std::fs::read_to_string(&old).unwrap(), "!hello");
+        assert_eq!(app.path.as_deref(), Some(old.as_path()));
+        assert!(!app.modified);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn rename_keeps_crlf_line_endings() {
+        let dir = temp_dir("rename-crlf");
+        let old = dir.join("old.md");
+        let new = dir.join("new.md");
+        std::fs::write(&old, "one\r\ntwo\r\n").unwrap();
+        let mut app = App::new(
+            Some(old.clone()),
+            None,
+            None,
+            None,
+            false,
+            Some(false),
+            None,
+        )
+        .unwrap();
+        assert!(app.buf.crlf);
+        app.rename("new.md");
+        assert_eq!(std::fs::read(&new).unwrap(), b"one\r\ntwo\r\n");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn ctrl_h_prefills_replace_from_the_selection() {
+        let mut app = app("hello world", false);
+        app.anchor = Some(Pos::new(0, 0));
+        app.cursor = Pos::new(0, 5);
+        app.on_key(KeyEvent::new(KeyCode::Char('h'), KeyModifiers::CONTROL));
+        let replace = app.replace.as_ref().unwrap();
+        assert_eq!(replace.find, "hello");
+        assert_eq!(replace.field, 1);
+        assert_eq!(app.search.as_deref(), Some("hello"));
+        assert_eq!(app.cursor, Pos::new(0, 0));
+        assert_eq!(app.anchor, None);
+    }
+
+    #[test]
+    fn replace_next_replaces_one_match_at_a_time() {
+        let mut app = app("one two one", false);
+        let mut replace = Replace::new("one".to_string());
+        replace.replace = "x".to_string();
+        app.replace = Some(replace);
+        app.replace_next();
+        assert_eq!(app.buf.text(), "x two one");
+        app.replace_next();
+        assert_eq!(app.buf.text(), "x two x");
+        app.replace_next();
+        assert_eq!(app.message, "no more matches");
+    }
+
+    #[test]
+    fn replace_all_is_one_undo_step() {
+        let mut app = app("one two one", false);
+        let mut replace = Replace::new("one".to_string());
+        replace.replace = "x".to_string();
+        app.replace = Some(replace);
+        app.replace_all();
+        assert_eq!(app.buf.text(), "x two x");
+        assert_eq!(app.message, "2 replaced");
+        app.undo();
+        assert_eq!(app.buf.text(), "one two one");
+        app.redo();
+        assert_eq!(app.buf.text(), "x two x");
+    }
+
+    #[test]
+    fn replace_all_skips_overlapping_matches() {
+        let mut app = app("aaaa", false);
+        let mut replace = Replace::new("aa".to_string());
+        replace.replace = "x".to_string();
+        app.replace = Some(replace);
+        app.replace_all();
+        assert_eq!(app.buf.text(), "xx");
+    }
+
+    #[test]
+    fn replace_refuses_readonly_files() {
+        let mut app = App::new(
+            None,
+            Some("hello".to_string()),
+            None,
+            None,
+            true,
+            Some(false),
+            None,
+        )
+        .unwrap();
+        app.on_key(KeyEvent::new(KeyCode::Char('h'), KeyModifiers::CONTROL));
+        assert!(app.replace.is_none());
+        assert_eq!(app.message, "read-only");
+    }
+
+    #[test]
+    fn replace_tab_switches_fields() {
+        let mut app = app("hello", false);
+        app.on_key(KeyEvent::new(KeyCode::Char('h'), KeyModifiers::CONTROL));
+        assert_eq!(app.replace.as_ref().unwrap().field, 0);
+        app.on_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        assert_eq!(app.replace.as_ref().unwrap().field, 1);
+        app.on_key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT));
+        assert_eq!(app.replace.as_ref().unwrap().field, 0);
     }
 
     #[test]
@@ -1842,6 +2631,29 @@ mod tests {
     }
 
     #[test]
+    fn reloads_line_endings_when_only_they_change() {
+        let dir = std::env::temp_dir();
+        let path = dir.join(format!("te-crlf-reload-{}.md", std::process::id()));
+        std::fs::write(&path, "one\n").unwrap();
+        let mut app = App::new(
+            Some(path.clone()),
+            None,
+            None,
+            None,
+            false,
+            Some(false),
+            Some(0),
+        )
+        .unwrap();
+        assert!(!app.buf.crlf);
+        std::fs::write(&path, "one\r\n").unwrap();
+        app.tick();
+        assert!(app.buf.crlf);
+        assert_eq!(app.buf.text(), "one\n");
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
     fn keeps_local_edits_when_the_file_changes() {
         let dir = std::env::temp_dir();
         let path = dir.join(format!("te-conflict-{}.md", std::process::id()));
@@ -1925,9 +2737,34 @@ mod tests {
     }
 
     #[test]
-    fn find_skips_overlaps() {
+    fn find_reports_overlaps() {
         let line: Vec<char> = "aaaa".chars().collect();
         let pat: Vec<char> = "aa".chars().collect();
         assert_eq!(find_in_line(&line, &pat), vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn replace_is_case_insensitive_and_non_overlapping() {
+        let line: Vec<char> = "aaaa aaaa".chars().collect();
+        let pat: Vec<char> = "aa".chars().collect();
+        let rep: Vec<char> = "x".chars().collect();
+        let (out, count) = replace_in_line(&line, &pat, &rep);
+        assert_eq!(out.iter().collect::<String>(), "xx xx");
+        assert_eq!(count, 4);
+
+        let line: Vec<char> = "Hello hello".chars().collect();
+        let pat: Vec<char> = "HELLO".chars().collect();
+        let rep: Vec<char> = "hi".chars().collect();
+        let (out, count) = replace_in_line(&line, &pat, &rep);
+        assert_eq!(out.iter().collect::<String>(), "hi hi");
+        assert_eq!(count, 2);
+    }
+
+    #[test]
+    fn replace_with_an_empty_pattern_changes_nothing() {
+        let line: Vec<char> = "hello".chars().collect();
+        let (out, count) = replace_in_line(&line, &[], &['x']);
+        assert_eq!(count, 0);
+        assert_eq!(out, line);
     }
 }

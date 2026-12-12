@@ -114,7 +114,11 @@ pub fn draw(app: &mut App, p: &mut Painter, w: u16, h: u16) -> io::Result<()> {
     let height = app.text_height;
     let sel = app.selection();
     let theme = app.theme;
-    let modal = app.help || app.quit_confirm || app.prompt.is_some() || app.picker.is_some();
+    let modal = app.help
+        || app.quit_confirm
+        || app.prompt.is_some()
+        || app.picker.is_some()
+        || app.replace.is_some();
 
     for y in 0..height {
         let flat = app.top + y;
@@ -164,7 +168,13 @@ pub fn draw(app: &mut App, p: &mut Painter, w: u16, h: u16) -> io::Result<()> {
         }
     }
 
-    draw_bar(app, p, w, h)?;
+    if app.focus {
+        if !app.message.is_empty() {
+            draw_message(app, p, w, h)?;
+        }
+    } else {
+        draw_bar(app, p, w, h)?;
+    }
 
     if app.help {
         draw_help(app, p, w, h)?;
@@ -178,11 +188,16 @@ pub fn draw(app: &mut App, p: &mut Painter, w: u16, h: u16) -> io::Result<()> {
     if app.picker.is_some() {
         draw_picker(app, p, w, h)?;
     }
+    if app.replace.is_some() {
+        draw_replace(app, p, w, h)?;
+    }
 
     let caret = if app.help || app.quit_confirm {
         None
     } else if app.picker.is_some() {
         picker_caret(app, w, h)
+    } else if app.replace.is_some() {
+        replace_caret(app, w, h)
     } else if app.prompt.is_some() {
         prompt_caret(app, w, h)
     } else {
@@ -197,6 +212,14 @@ pub fn draw(app: &mut App, p: &mut Painter, w: u16, h: u16) -> io::Result<()> {
     };
     app.caret = caret;
 
+    Ok(())
+}
+
+fn draw_message(app: &App, p: &mut Painter, w: u16, h: u16) -> io::Result<()> {
+    // A compact chip instead of a full bar, so focus mode stays quiet.
+    let y = h.saturating_sub(1);
+    let text = take_width(&format!(" {} ", app.message), w as usize);
+    p.put(0, y, &text, app.theme.status)?;
     Ok(())
 }
 
@@ -322,6 +345,7 @@ fn draw_prompt(app: &App, p: &mut Painter, w: u16, h: u16) -> io::Result<()> {
     let hint = match prompt.kind {
         PromptKind::Open => "Enter open   Esc cancel",
         PromptKind::SaveAs => "Enter save   Esc cancel",
+        PromptKind::Rename => "Enter rename   Esc cancel",
         PromptKind::Find => "Enter find   Esc cancel",
     };
     p.put(x0 + 1, y0 + 3, &take_width(hint, room), theme.status)?;
@@ -337,6 +361,60 @@ fn prompt_caret(app: &App, w: u16, h: u16) -> Option<(u16, u16)> {
     let before: String = shown.chars().take(cursor).collect();
     let x = x0 + 1 + UnicodeWidthStr::width(before.as_str()) as u16;
     Some((x.min(w.saturating_sub(1)), y0 + 2))
+}
+
+fn replace_size(w: u16) -> (u16, u16) {
+    (w.saturating_sub(4).clamp(24, 72), 5)
+}
+
+fn draw_replace(app: &App, p: &mut Painter, w: u16, h: u16) -> io::Result<()> {
+    let Some(rep) = &app.replace else {
+        return Ok(());
+    };
+    let theme = app.theme;
+    let (bw, bh) = replace_size(w);
+    let (x0, y0) = box_origin(w, h, bw, bh);
+    panel(p, x0, y0, bw, bh, theme.status)?;
+
+    let input_x = x0 + 9;
+    let room = bw.saturating_sub(10) as usize;
+    let fields = [("find", &rep.find), ("replace", &rep.replace)];
+    for (i, (label, text)) in fields.iter().enumerate() {
+        let y = y0 + 1 + i as u16;
+        let style = if rep.field == i {
+            theme.status_accent
+        } else {
+            theme.status
+        };
+        p.put(x0 + 1, y, &format!("{label:<7}"), style)?;
+        let (shown, _) = input_view(text.as_str(), rep.cursors[i], room);
+        p.put(input_x, y, &shown, theme.status)?;
+    }
+
+    let hint = "Enter next   Ctrl+A all   Tab field   Esc close";
+    p.put(
+        x0 + 1,
+        y0 + 3,
+        &take_width(hint, bw.saturating_sub(2) as usize),
+        theme.status,
+    )?;
+    Ok(())
+}
+
+fn replace_caret(app: &App, w: u16, h: u16) -> Option<(u16, u16)> {
+    let rep = app.replace.as_ref()?;
+    let (bw, _bh) = replace_size(w);
+    let (x0, y0) = box_origin(w, h, bw, 5);
+    let room = bw.saturating_sub(10) as usize;
+    let text = if rep.field == 0 {
+        &rep.find
+    } else {
+        &rep.replace
+    };
+    let (shown, cursor) = input_view(text, rep.cursors[rep.field], room);
+    let before: String = shown.chars().take(cursor).collect();
+    let x = x0 + 9 + UnicodeWidthStr::width(before.as_str()) as u16;
+    Some((x.min(x0 + bw.saturating_sub(2)), y0 + 1 + rep.field as u16))
 }
 
 fn draw_picker(app: &mut App, p: &mut Painter, w: u16, h: u16) -> io::Result<()> {
@@ -530,6 +608,7 @@ fn prompt_label(kind: PromptKind) -> &'static str {
     match kind {
         PromptKind::Open => "open",
         PromptKind::SaveAs => "save as",
+        PromptKind::Rename => "rename",
         PromptKind::Find => "find",
     }
 }
@@ -573,12 +652,20 @@ fn truncate_left(text: &str, max: usize) -> String {
 const HELP_ROWS: &[(&str, &str, &str, &str)] = &[
     ("Ctrl+Q", "quit", "Ctrl+S", "save"),
     ("Ctrl+P", "fuzzy open", "Ctrl+O", "open path"),
-    ("Ctrl+F", "find", "F3", "find next"),
+    ("F6", "rename file", "Ctrl+F", "find"),
+    ("Ctrl+H", "replace", "F3", "find next"),
     ("Shift+F3", "find previous", "Ctrl+Z", "undo"),
     ("Ctrl+Y", "redo", "Ctrl+A", "select all"),
     ("Ctrl+C", "copy", "Ctrl+X", "cut"),
-    ("Ctrl+V", "paste", "F2 / Alt+M", "markdown on/off"),
-    ("Alt+Z", "focus mode", "Arrows", "move by row"),
+    ("Ctrl+V", "paste", "Ctrl+K", "delete line"),
+    (
+        "Ctrl+Backspace",
+        "delete word",
+        "Ctrl+Delete",
+        "delete word fwd",
+    ),
+    ("F2 / Alt+M", "markdown on/off", "Alt+Z", "focus mode"),
+    ("Arrows", "move by row", "Esc", "clear selection"),
     ("Ctrl+Left/Right", "word", "Ctrl+Up/Down", "paragraph"),
     ("Home/End", "row ends", "Ctrl+Home/End", "file ends"),
     ("PgUp/PgDn", "scroll", "", ""),

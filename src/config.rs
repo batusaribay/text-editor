@@ -151,6 +151,10 @@ impl State {
         }
     }
 
+    pub fn remove(&mut self, path: &Path) {
+        self.entries.retain(|e| e.path != path);
+    }
+
     pub fn save(&self) {
         let dir = config_dir();
         if fs::create_dir_all(&dir).is_err() {
@@ -201,6 +205,20 @@ mod tests {
     fn bools() {
         assert!(parse_bool("true"));
         assert!(!parse_bool("false"));
+    }
+
+    #[test]
+    fn state_removes_a_path() {
+        let mut s = State::default();
+        let path = PathBuf::from("/tmp/old.md");
+        s.put(Entry {
+            path: path.clone(),
+            line: 1,
+            col: 2,
+            markdown: true,
+        });
+        s.remove(&path);
+        assert!(s.get(&path).is_none());
     }
 
     #[test]

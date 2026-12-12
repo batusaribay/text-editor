@@ -13,16 +13,19 @@ impl Pos {
 #[derive(Clone, Debug)]
 pub struct Buffer {
     pub lines: Vec<Vec<char>>,
+    pub crlf: bool,
 }
 
 impl Buffer {
     pub fn new() -> Buffer {
         Buffer {
             lines: vec![Vec::new()],
+            crlf: false,
         }
     }
 
     pub fn from_text(text: &str) -> Buffer {
+        let crlf = text.contains("\r\n");
         let mut lines: Vec<Vec<char>> = text
             .split('\n')
             .map(|l| l.trim_end_matches('\r').chars().collect())
@@ -30,14 +33,27 @@ impl Buffer {
         if lines.is_empty() {
             lines.push(Vec::new());
         }
-        Buffer { lines }
+        Buffer { lines, crlf }
     }
 
     pub fn text(&self) -> String {
+        self.join("\n")
+    }
+
+    /// Text as it should be written to disk, keeping the file's line endings.
+    pub fn file_text(&self) -> String {
+        if self.crlf {
+            self.join("\r\n")
+        } else {
+            self.text()
+        }
+    }
+
+    fn join(&self, sep: &str) -> String {
         let mut out = String::new();
         for (i, line) in self.lines.iter().enumerate() {
             if i > 0 {
-                out.push('\n');
+                out.push_str(sep);
             }
             out.extend(line.iter());
         }
@@ -128,6 +144,29 @@ impl Buffer {
             self.lines.drain(a.line + 1..=b.line);
         }
         a
+    }
+
+    /// Remove whole lines, newlines included, and return where the cursor
+    /// should land. Removing the last line lands at the end of the one before.
+    pub fn delete_lines(&mut self, start: usize, end: usize) -> Pos {
+        let start = start.min(self.lines.len() - 1);
+        let end = end.min(self.lines.len() - 1);
+        let (start, end) = if start <= end {
+            (start, end)
+        } else {
+            (end, start)
+        };
+        self.lines.drain(start..=end);
+        if self.lines.is_empty() {
+            self.lines.push(Vec::new());
+            return Pos::new(0, 0);
+        }
+        if start >= self.lines.len() {
+            let line = self.lines.len() - 1;
+            Pos::new(line, self.lines[line].len())
+        } else {
+            Pos::new(start, 0)
+        }
     }
 
     pub fn slice(&self, a: Pos, b: Pos) -> String {
@@ -243,6 +282,28 @@ mod tests {
     }
 
     #[test]
+    fn crlf_is_normalized_but_preserved_for_disk() {
+        let b = Buffer::from_text("one\r\ntwo\r\n");
+        assert!(b.crlf);
+        assert_eq!(b.text(), "one\ntwo\n");
+        assert_eq!(b.file_text(), "one\r\ntwo\r\n");
+    }
+
+    #[test]
+    fn lf_files_stay_lf_on_disk() {
+        let b = Buffer::from_text("one\ntwo\n");
+        assert!(!b.crlf);
+        assert_eq!(b.file_text(), "one\ntwo\n");
+    }
+
+    #[test]
+    fn mixed_endings_are_saved_as_crlf() {
+        let b = Buffer::from_text("one\r\ntwo\nthree");
+        assert!(b.crlf);
+        assert_eq!(b.file_text(), "one\r\ntwo\r\nthree");
+    }
+
+    #[test]
     fn crlf_is_normalized() {
         assert_eq!(Buffer::from_text("a\r\nb").text(), "a\nb");
     }
@@ -261,6 +322,38 @@ mod tests {
         let p = b.delete_range(Pos::new(0, 1), Pos::new(1, 3));
         assert_eq!(p, Pos::new(0, 1));
         assert_eq!(b.text(), "hld");
+    }
+
+    #[test]
+    fn delete_lines_removes_a_middle_line() {
+        let mut b = Buffer::from_text("a\nb\nc");
+        let p = b.delete_lines(1, 1);
+        assert_eq!(p, Pos::new(1, 0));
+        assert_eq!(b.text(), "a\nc");
+    }
+
+    #[test]
+    fn delete_lines_removes_a_range() {
+        let mut b = Buffer::from_text("a\nb\nc\nd");
+        let p = b.delete_lines(1, 2);
+        assert_eq!(p, Pos::new(1, 0));
+        assert_eq!(b.text(), "a\nd");
+    }
+
+    #[test]
+    fn delete_lines_lands_at_the_end_of_the_previous_line() {
+        let mut b = Buffer::from_text("a\nb");
+        let p = b.delete_lines(1, 1);
+        assert_eq!(p, Pos::new(0, 1));
+        assert_eq!(b.text(), "a");
+    }
+
+    #[test]
+    fn delete_lines_keeps_one_empty_line() {
+        let mut b = Buffer::from_text("only");
+        let p = b.delete_lines(0, 0);
+        assert_eq!(p, Pos::new(0, 0));
+        assert_eq!(b.text(), "");
     }
 
     #[test]

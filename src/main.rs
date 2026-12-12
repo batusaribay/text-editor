@@ -154,7 +154,7 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Parsed, String> {
 }
 
 fn print_help() {
-    println!("A Rust CLI for editing text and markdown");
+    println!("A Rust TUI for editing text and markdown");
     println!();
     println!("Usage: text-editor [OPTIONS] [FILE]");
     println!();
