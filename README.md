@@ -39,10 +39,19 @@ stays raw when you reopen it.
 
 Layout is cached by buffer version and window width, and moving the cursor
 re-renders only the line it left and the line it entered, so navigation stays
-instant in large files. The file on disk is never rewrapped on save, because
-wrapping is a screen decision and rewriting the file to match the window would
-make every later diff noisy. F1 shows every key, and save is manual by default
-so a file cannot change under you.
+instant in large files. Alt+Z narrows the text to 80 cells and hides the line
+numbers, for a writing column without chrome.
+
+Ctrl+P opens a fuzzy finder rooted at the folder of the current file: typing
+filters paths by subsequence, Enter opens the selection, and Esc returns to the
+text. Dotfiles and heavy directories stay out of the way until F4, and
+`finder-ignore` changes which names count as heavy. Jumping between notes never
+needs a file tree or a typed path.
+
+The file on disk is never rewrapped on save, because wrapping is a screen
+decision and rewriting the file to match the window would make every later diff
+noisy. F1 shows every key, and save is manual by default so a file cannot
+change under you.
 
 ## Usage
 
@@ -80,10 +89,12 @@ printf 'piped text\n' | text-editor -
 line-numbers = true
 autosave = 0
 tab-width = 4
+finder-ignore = "target, node_modules, dist, build, __pycache__"
 ```
 
 Every flag overrides the config for that session, and nothing a flag changes is
-written back to the config.
+written back to the config. `finder-ignore` replaces the skip list entirely, so
+an empty value makes the finder scan everything by default.
 
 ## Installation
 

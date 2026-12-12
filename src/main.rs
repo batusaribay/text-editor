@@ -4,6 +4,7 @@ mod config;
 mod draw;
 mod layout;
 mod markdown;
+mod picker;
 mod theme;
 
 use std::io::{self, IsTerminal, Read, Write};

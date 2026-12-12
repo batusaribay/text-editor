@@ -11,11 +11,14 @@ pub fn config_dir() -> PathBuf {
     PathBuf::from(home).join(".config").join("text-editor")
 }
 
+pub const DEFAULT_IGNORE: &[&str] = &["target", "node_modules", "dist", "build", "__pycache__"];
+
 #[derive(Clone, Debug)]
 pub struct Config {
     pub line_numbers: bool,
     pub autosave: u64,
     pub tab_width: usize,
+    pub ignore: Vec<String>,
 }
 
 impl Default for Config {
@@ -24,6 +27,7 @@ impl Default for Config {
             line_numbers: true,
             autosave: 0,
             tab_width: 4,
+            ignore: DEFAULT_IGNORE.iter().map(|s| s.to_string()).collect(),
         }
     }
 }
@@ -49,6 +53,7 @@ impl Config {
                 "tab-width" => {
                     cfg.tab_width = value.parse().unwrap_or(4).clamp(1, 16);
                 }
+                "finder-ignore" => cfg.ignore = parse_list(value),
                 _ => {}
             }
         }
@@ -60,7 +65,9 @@ impl Config {
         if fs::create_dir_all(&dir).is_err() {
             return;
         }
-        let text = "\
+        let ignore = DEFAULT_IGNORE.join(", ");
+        let text = format!(
+            "\
 # text-editor configuration, every key is optional.
 
 # show source line numbers in a gutter
@@ -71,9 +78,22 @@ autosave = 0
 
 # spaces inserted by the Tab key, and the width tabs are expanded to
 tab-width = 4
-";
+
+# names the file finder skips, comma separated, an empty list skips nothing
+finder-ignore = \"{ignore}\"
+"
+        );
         let _ = fs::write(dir.join("config.toml"), text);
     }
+}
+
+fn parse_list(value: &str) -> Vec<String> {
+    value
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect()
 }
 
 fn parse_bool(v: &str) -> bool {
@@ -181,5 +201,15 @@ mod tests {
     fn bools() {
         assert!(parse_bool("true"));
         assert!(!parse_bool("false"));
+    }
+
+    #[test]
+    fn lists_trim_and_drop_empty_entries() {
+        assert_eq!(
+            parse_list(" target, ,node_modules "),
+            vec!["target".to_string(), "node_modules".to_string()]
+        );
+        assert!(parse_list("").is_empty());
+        assert!(parse_list(" , ").is_empty());
     }
 }

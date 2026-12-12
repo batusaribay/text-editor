@@ -7,7 +7,8 @@ use crossterm::terminal::{Clear, ClearType};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::app::{App, Mode, PromptKind};
-use crate::theme::Style;
+use crate::picker;
+use crate::theme::{Style, Theme};
 
 pub struct Painter {
     out: io::Stdout,
@@ -113,7 +114,7 @@ pub fn draw(app: &mut App, p: &mut Painter, w: u16, h: u16) -> io::Result<()> {
     let height = app.text_height;
     let sel = app.selection();
     let theme = app.theme;
-    let modal = app.help || app.quit_confirm || app.prompt.is_some();
+    let modal = app.help || app.quit_confirm || app.prompt.is_some() || app.picker.is_some();
 
     for y in 0..height {
         let flat = app.top + y;
@@ -123,7 +124,7 @@ pub fn draw(app: &mut App, p: &mut Painter, w: u16, h: u16) -> io::Result<()> {
         let (line, row) = app.layout.locate(flat);
         let visual = &app.layout.lines[line].rows[row];
 
-        if app.config.line_numbers && row == 0 {
+        if app.number_width > 0 && row == 0 {
             let label = format!("{:>width$}", line + 1, width = app.number_width);
             let left = app.gutter.saturating_sub(app.number_width + 2);
             p.put(left as u16, y as u16, &label, theme.line_number)?;
@@ -174,9 +175,14 @@ pub fn draw(app: &mut App, p: &mut Painter, w: u16, h: u16) -> io::Result<()> {
     if app.prompt.is_some() {
         draw_prompt(app, p, w, h)?;
     }
+    if app.picker.is_some() {
+        draw_picker(app, p, w, h)?;
+    }
 
     let caret = if app.help || app.quit_confirm {
         None
+    } else if app.picker.is_some() {
+        picker_caret(app, w, h)
     } else if app.prompt.is_some() {
         prompt_caret(app, w, h)
     } else {
@@ -333,6 +339,169 @@ fn prompt_caret(app: &App, w: u16, h: u16) -> Option<(u16, u16)> {
     Some((x.min(w.saturating_sub(1)), y0 + 2))
 }
 
+fn draw_picker(app: &mut App, p: &mut Painter, w: u16, h: u16) -> io::Result<()> {
+    let theme = app.theme;
+    let results = app.picker.as_ref().map_or(0, |p| p.hits.len());
+    let (x0, y0, bw, bh) = picker::box_of(w, h, results);
+    let rows = picker::visible_rows(bh);
+    if let Some(picker) = app.picker.as_mut() {
+        picker.clamp_top(rows);
+    }
+    let Some(picker) = app.picker.as_ref() else {
+        return Ok(());
+    };
+    panel(p, x0, y0, bw, bh, theme.status)?;
+
+    let room = bw.saturating_sub(4) as usize;
+    p.put(x0 + 1, y0 + 1, ">", theme.status_accent)?;
+    let (shown, _) = input_view(&picker.query, picker.cursor, room);
+    p.put(x0 + 3, y0 + 1, &shown, theme.status)?;
+
+    if picker.hits.is_empty() {
+        let note = if picker.query.is_empty() {
+            "no files"
+        } else {
+            "no matches"
+        };
+        p.put(
+            x0 + 1,
+            y0 + 2,
+            &take_width(note, bw.saturating_sub(2) as usize),
+            theme.status.patch(Style {
+                dim: true,
+                ..Style::PLAIN
+            }),
+        )?;
+    } else {
+        let text_room = bw.saturating_sub(2) as usize;
+        for i in 0..rows {
+            let Some(hit) = picker.hits.get(picker.top + i) else {
+                break;
+            };
+            let y = y0 + 2 + i as u16;
+            let selected = picker.top + i == picker.selected;
+            if selected {
+                let blank = " ".repeat(text_room);
+                p.put(x0 + 1, y, &blank, theme.picker_selected)?;
+            }
+            draw_picker_row(
+                p,
+                x0 + 1,
+                y,
+                text_room,
+                picker.display(hit),
+                &hit.indices,
+                selected,
+                theme,
+            )?;
+        }
+    }
+
+    let hint_style = theme.status.patch(Style {
+        dim: true,
+        ..Style::PLAIN
+    });
+    let toggle = if picker.all {
+        "F4 hide all"
+    } else {
+        "F4 reveal all"
+    };
+    let hint = if picker.hits.is_empty() {
+        format!("{toggle}   Enter open   Esc close")
+    } else {
+        format!("{toggle}   Enter open   Esc close   Up/Down move")
+    };
+    let count = if picker.hits.is_empty() {
+        "0 files".to_string()
+    } else {
+        format!("{} / {}", picker.selected + 1, picker.hits.len())
+    };
+    let count_w = UnicodeWidthStr::width(count.as_str()) as u16;
+    let hint_room = bw.saturating_sub(2 + count_w + 2) as usize;
+    p.put(
+        x0 + 1,
+        y0 + bh - 1,
+        &take_width(&hint, hint_room),
+        hint_style,
+    )?;
+    if count_w + 1 < bw {
+        p.put(x0 + bw - 1 - count_w, y0 + bh - 1, &count, hint_style)?;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_picker_row(
+    p: &mut Painter,
+    x: u16,
+    y: u16,
+    room: usize,
+    display: &str,
+    indices: &[usize],
+    selected: bool,
+    theme: Theme,
+) -> io::Result<()> {
+    let chars: Vec<char> = display.chars().collect();
+    // Long paths lose their leading directories, never the file name.
+    let mut start = chars.len();
+    let mut used = 0;
+    while start > 0 {
+        let w = UnicodeWidthChar::width(chars[start - 1]).unwrap_or(0);
+        if used + w > room {
+            break;
+        }
+        used += w;
+        start -= 1;
+    }
+
+    let base = if selected {
+        theme.picker_selected
+    } else {
+        theme.status
+    };
+    let slash = chars.iter().rposition(|c| *c == '/');
+    let mut x = x;
+    let mut run = String::new();
+    let mut run_style = Style::PLAIN;
+    for (i, ch) in chars.iter().enumerate().skip(start) {
+        let mut style = if slash.is_some_and(|s| i <= s) {
+            base.patch(Style {
+                dim: true,
+                ..Style::PLAIN
+            })
+        } else {
+            base.patch(Style {
+                bold: true,
+                ..Style::PLAIN
+            })
+        };
+        if indices.contains(&i) {
+            style = style.patch(theme.picker_match);
+        }
+        if style != run_style && !run.is_empty() {
+            p.put(x, y, &run, run_style)?;
+            x = x.saturating_add(UnicodeWidthStr::width(run.as_str()) as u16);
+            run.clear();
+        }
+        run_style = style;
+        run.push(*ch);
+    }
+    if !run.is_empty() {
+        p.put(x, y, &run, run_style)?;
+    }
+    Ok(())
+}
+
+fn picker_caret(app: &App, w: u16, h: u16) -> Option<(u16, u16)> {
+    let picker = app.picker.as_ref()?;
+    let (x0, y0, bw, _) = picker::box_of(w, h, picker.hits.len());
+    let room = bw.saturating_sub(4) as usize;
+    let (shown, cursor) = input_view(&picker.query, picker.cursor, room);
+    let before: String = shown.chars().take(cursor).collect();
+    let x = x0 + 3 + UnicodeWidthStr::width(before.as_str()) as u16;
+    Some((x.min(x0 + bw.saturating_sub(2)), y0 + 1))
+}
+
 fn draw_quit(app: &App, p: &mut Painter, w: u16, h: u16) -> io::Result<()> {
     let theme = app.theme;
     let bw = w.saturating_sub(4).clamp(16, 56);
@@ -403,13 +572,13 @@ fn truncate_left(text: &str, max: usize) -> String {
 
 const HELP_ROWS: &[(&str, &str, &str, &str)] = &[
     ("Ctrl+Q", "quit", "Ctrl+S", "save"),
-    ("Ctrl+O", "open file", "Ctrl+F", "find"),
-    ("F3", "find next", "Shift+F3", "find previous"),
-    ("Ctrl+Z", "undo", "Ctrl+Y", "redo"),
-    ("Ctrl+A", "select all", "Ctrl+C", "copy"),
-    ("Ctrl+X", "cut", "Ctrl+V", "paste"),
-    ("F2 / Alt+M", "markdown on/off", "Alt+Z", "focus mode"),
-    ("Arrows", "move by row", "Esc", "clear selection"),
+    ("Ctrl+P", "fuzzy open", "Ctrl+O", "open path"),
+    ("Ctrl+F", "find", "F3", "find next"),
+    ("Shift+F3", "find previous", "Ctrl+Z", "undo"),
+    ("Ctrl+Y", "redo", "Ctrl+A", "select all"),
+    ("Ctrl+C", "copy", "Ctrl+X", "cut"),
+    ("Ctrl+V", "paste", "F2 / Alt+M", "markdown on/off"),
+    ("Alt+Z", "focus mode", "Arrows", "move by row"),
     ("Ctrl+Left/Right", "word", "Ctrl+Up/Down", "paragraph"),
     ("Home/End", "row ends", "Ctrl+Home/End", "file ends"),
     ("PgUp/PgDn", "scroll", "", ""),

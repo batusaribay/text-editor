@@ -9,6 +9,7 @@ use crate::buffer::{Buffer, Pos};
 use crate::config::{Config, Entry, State};
 use crate::layout::{Layout, LineLayout, wrap};
 use crate::markdown::{MarkdownRenderer, plain};
+use crate::picker::{self, Picker};
 use crate::theme::Theme;
 
 const UNDO_LIMIT: usize = 400;
@@ -109,6 +110,9 @@ pub struct App {
     typing: bool,
 
     pub prompt: Option<Prompt>,
+    pub picker: Option<Picker>,
+    picker_root: PathBuf,
+    picker_all: bool,
     pub message: String,
     message_at: Instant,
     pub search: Option<String>,
@@ -191,6 +195,7 @@ impl App {
         let saved_lines = buf.lines.clone();
         let path_label = path_label(path.as_deref());
         let disk = path.as_deref().and_then(stamp);
+        let picker_root = initial_picker_root(path.as_deref());
 
         Ok(App {
             buf,
@@ -219,6 +224,9 @@ impl App {
             redo: Vec::new(),
             typing: false,
             prompt: None,
+            picker: None,
+            picker_root,
+            picker_all: false,
             message: String::new(),
             message_at: Instant::now(),
             search: None,
@@ -246,7 +254,7 @@ impl App {
         self.width = w;
         self.height = h;
         self.text_height = (h as usize).saturating_sub(1).max(1);
-        let digits = if self.config.line_numbers {
+        let digits = if self.config.line_numbers && !self.focus {
             self.buf.lines.len().to_string().len()
         } else {
             0
@@ -736,6 +744,7 @@ impl App {
                 self.disk_notified = false;
                 self.flash("saved");
                 self.remember();
+                self.state.save();
             }
             Err(e) => self.flash(format!("save failed: {e}")),
         }
@@ -759,6 +768,7 @@ impl App {
                 self.disk_notified = false;
                 self.flash("saved");
                 self.remember();
+                self.state.save();
             }
             Err(e) => self.flash(format!("save failed: {e}")),
         }
@@ -769,26 +779,39 @@ impl App {
         if path.as_os_str().is_empty() {
             return;
         }
+        self.load_path(&path);
+    }
+
+    /// Load a path from the open prompt or the fuzzy picker.
+    fn load_path(&mut self, path: &Path) -> bool {
         if self.modified {
             self.flash("unsaved changes, save first");
-            return;
+            return false;
         }
-        match fs::read(&path) {
+        match fs::read(path) {
             Ok(bytes) => match String::from_utf8(bytes) {
                 Ok(text) => {
+                    // Keep the old file's cursor and mode before moving on.
+                    self.remember();
                     self.buf = Buffer::from_text(&text);
-                    self.path = Some(path.clone());
+                    self.path = Some(path.to_path_buf());
+                    let abs = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+                    if !abs.starts_with(&self.picker_root) {
+                        if let Some(parent) = abs.parent() {
+                            self.picker_root = parent.to_path_buf();
+                        }
+                    }
                     self.path_label = path_label(self.path.as_deref());
                     self.cursor = Pos::default();
                     self.anchor = None;
                     self.undo.clear();
                     self.redo.clear();
                     self.mark_saved();
-                    self.disk = stamp(&path);
+                    self.disk = stamp(path);
                     self.disk_notified = false;
                     self.top = 0;
                     self.invalidate();
-                    if let Some(entry) = self.state.get(&path) {
+                    if let Some(entry) = self.state.get(path) {
                         self.mode = if entry.markdown {
                             Mode::Markdown
                         } else {
@@ -796,7 +819,7 @@ impl App {
                         };
                         self.cursor = self.buf.clamp(Pos::new(entry.line, entry.col));
                     } else {
-                        self.mode = if is_markdown_path(&path) {
+                        self.mode = if is_markdown_path(path) {
                             Mode::Markdown
                         } else {
                             Mode::Plain
@@ -804,10 +827,17 @@ impl App {
                     }
                     self.flash(format!("opened {}", path.display()));
                     self.invalidate();
+                    true
                 }
-                Err(_) => self.flash("file is not valid UTF-8"),
+                Err(_) => {
+                    self.flash("file is not valid UTF-8");
+                    false
+                }
             },
-            Err(e) => self.flash(format!("open failed: {e}")),
+            Err(e) => {
+                self.flash(format!("open failed: {e}"));
+                false
+            }
         }
     }
 
@@ -821,7 +851,6 @@ impl App {
             col: self.cursor.col,
             markdown: self.mode == Mode::Markdown,
         });
-        self.state.save();
     }
 
     pub fn quit(&mut self) {
@@ -870,6 +899,7 @@ impl App {
         };
         self.invalidate();
         self.remember();
+        self.state.save();
         let message = match self.mode {
             Mode::Markdown => "markdown rendering on",
             Mode::Plain => "markdown rendering off",
@@ -930,6 +960,110 @@ impl App {
             .into_iter()
             .map(|start| (start, start + pat.len()))
             .collect()
+    }
+
+    // Fuzzy finder ---------------------------------------------------------
+
+    pub fn open_picker(&mut self) {
+        self.picker = Some(Picker::new(
+            self.picker_root.clone(),
+            self.picker_all,
+            self.config.ignore.clone(),
+        ));
+    }
+
+    fn picker_accept(&mut self) {
+        let Some(path) = self
+            .picker
+            .as_ref()
+            .and_then(Picker::selected_path)
+            .map(Path::to_path_buf)
+        else {
+            self.flash("no matches");
+            return;
+        };
+        if self.load_path(&path) {
+            self.picker = None;
+        }
+    }
+
+    fn picker_move(&mut self, delta: isize) {
+        let results = self.picker.as_ref().map_or(0, |p| p.hits.len());
+        let rows = picker::visible_rows(picker::box_of(self.width, self.height, results).3);
+        if let Some(p) = self.picker.as_mut() {
+            p.move_by(delta, rows);
+        }
+    }
+
+    fn picker_key(&mut self, k: KeyEvent) {
+        let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = k.modifiers.contains(KeyModifiers::ALT);
+        let results = self.picker.as_ref().map_or(0, |p| p.hits.len());
+        let rows =
+            picker::visible_rows(picker::box_of(self.width, self.height, results).3) as isize;
+        match k.code {
+            KeyCode::Esc => self.picker = None,
+            KeyCode::Enter => self.picker_accept(),
+            KeyCode::F(4) => {
+                if let Some(picker) = self.picker.as_mut() {
+                    picker.toggle_all();
+                    self.picker_all = picker.all;
+                }
+            }
+            KeyCode::Up => self.picker_move(-1),
+            KeyCode::Down => self.picker_move(1),
+            KeyCode::PageUp => self.picker_move(-rows),
+            KeyCode::PageDown => self.picker_move(rows),
+            KeyCode::Char('p') if ctrl => self.picker_move(-1),
+            KeyCode::Char('n') if ctrl => self.picker_move(1),
+            KeyCode::Char('u') if ctrl => {
+                if let Some(p) = self.picker.as_mut() {
+                    p.clear();
+                }
+            }
+            _ => {
+                let Some(picker) = self.picker.as_mut() else {
+                    return;
+                };
+                match k.code {
+                    KeyCode::Backspace => picker.backspace(),
+                    KeyCode::Delete => picker.delete(),
+                    KeyCode::Left => picker.left(),
+                    KeyCode::Right => picker.right(),
+                    KeyCode::Home => picker.home(),
+                    KeyCode::End => picker.end(),
+                    KeyCode::Char(c) if !ctrl && !alt => picker.insert(c),
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    fn picker_mouse(&mut self, m: MouseEvent) {
+        let results = self.picker.as_ref().map_or(0, |p| p.hits.len());
+        let (x0, y0, bw, bh) = picker::box_of(self.width, self.height, results);
+        let inside =
+            m.column >= x0 && m.column < x0 + bw && m.row >= y0 && m.row < y0.saturating_add(bh);
+        match m.kind {
+            MouseEventKind::Down(MouseButton::Left) => {
+                if !inside || m.row < y0 + 2 || m.row >= y0 + bh - 1 {
+                    return;
+                }
+                let index = (m.row - (y0 + 2)) as usize;
+                if let Some(picker) = self.picker.as_mut() {
+                    let hit = picker.top + index;
+                    if hit < picker.hits.len() {
+                        picker.selected = hit;
+                    } else {
+                        return;
+                    }
+                }
+                self.picker_accept();
+            }
+            MouseEventKind::ScrollDown if inside => self.picker_move(3),
+            MouseEventKind::ScrollUp if inside => self.picker_move(-3),
+            _ => {}
+        }
     }
 
     // Prompt ---------------------------------------------------------------
@@ -999,6 +1133,11 @@ impl App {
             self.prompt_key(k);
             return;
         }
+        if self.picker.is_some() {
+            self.message.clear();
+            self.picker_key(k);
+            return;
+        }
         self.message.clear();
 
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
@@ -1008,6 +1147,7 @@ impl App {
         match k.code {
             KeyCode::Char('q') if ctrl => self.quit(),
             KeyCode::Char('s') if ctrl => self.save(),
+            KeyCode::Char('p') if ctrl => self.open_picker(),
             KeyCode::Char('o') if ctrl => {
                 let start = self
                     .path
@@ -1086,6 +1226,10 @@ impl App {
     }
 
     pub fn on_mouse(&mut self, m: MouseEvent) {
+        if self.picker.is_some() {
+            self.picker_mouse(m);
+            return;
+        }
         if self.help || self.quit_confirm || self.prompt.is_some() {
             return;
         }
@@ -1262,6 +1406,27 @@ fn list_prefix(chars: &[char]) -> Option<(usize, String)> {
     }
 
     None
+}
+
+/// The fuzzy finder starts at the working directory, unless the opened file
+/// lives outside it.
+fn initial_picker_root(path: Option<&Path>) -> PathBuf {
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let cwd = fs::canonicalize(&cwd).unwrap_or(cwd);
+    let Some(p) = path else {
+        return cwd;
+    };
+    let abs = if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        cwd.join(p)
+    };
+    let abs = fs::canonicalize(&abs).unwrap_or(abs);
+    if abs.starts_with(&cwd) {
+        cwd
+    } else {
+        abs.parent().map_or(cwd, Path::to_path_buf)
+    }
 }
 
 fn is_markdown_path(path: &Path) -> bool {
@@ -1526,6 +1691,88 @@ mod tests {
         assert!(!app.modified);
         app.redo();
         assert!(app.modified);
+    }
+
+    #[test]
+    fn unsaved_changes_block_switching_files() {
+        let dir = std::env::temp_dir();
+        let path = dir.join(format!("te-switch-{}.md", std::process::id()));
+        std::fs::write(&path, "other").unwrap();
+        let mut app = app("hi", false);
+        app.insert_char('!');
+        assert!(!app.load_path(&path));
+        assert_eq!(app.buf.text(), "!hi");
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn load_path_switches_the_buffer() {
+        let dir = std::env::temp_dir();
+        let path = dir.join(format!("te-load-{}.txt", std::process::id()));
+        std::fs::write(&path, "fresh").unwrap();
+        let mut app = app("old", false);
+        assert!(app.load_path(&path));
+        assert_eq!(app.buf.text(), "fresh");
+        assert_eq!(app.path.as_deref(), Some(path.as_path()));
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn picker_enter_opens_the_selected_file() {
+        let dir = std::env::temp_dir().join(format!("te-pick-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("chosen.md"), "picked").unwrap();
+        let mut app = app("old", false);
+        app.picker = Some(crate::picker::Picker::new(dir.clone(), false, Vec::new()));
+        app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(app.picker.is_none());
+        assert_eq!(app.buf.text(), "picked");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn f4_reveals_hidden_files_in_the_picker() {
+        let dir = std::env::temp_dir().join(format!("te-pick-all-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("visible.md"), "a").unwrap();
+        std::fs::write(dir.join(".hidden.md"), "b").unwrap();
+        let mut app = app("old", false);
+        app.picker = Some(crate::picker::Picker::new(dir.clone(), false, Vec::new()));
+        assert_eq!(app.picker.as_ref().unwrap().hits.len(), 1);
+        app.on_key(KeyEvent::new(KeyCode::F(4), KeyModifiers::NONE));
+        assert_eq!(app.picker.as_ref().unwrap().hits.len(), 2);
+        assert!(app.picker_all);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn focus_hides_line_numbers_and_restores_them() {
+        let mut app = App::new(
+            None,
+            Some("one\ntwo".to_string()),
+            None,
+            None,
+            false,
+            Some(true),
+            None,
+        )
+        .unwrap();
+        app.prepare(100, 20);
+        assert!(app.number_width > 0);
+        assert!(app.gutter > 1);
+
+        app.focus = true;
+        app.prepare(100, 20);
+        assert_eq!(app.number_width, 0);
+        assert_eq!(app.gutter, 1);
+        assert_eq!(app.text_width, 80);
+
+        app.focus = false;
+        app.prepare(100, 20);
+        assert!(app.number_width > 0);
+        assert!(app.gutter > 1);
     }
 
     #[test]

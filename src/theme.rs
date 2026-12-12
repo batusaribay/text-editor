@@ -63,6 +63,8 @@ pub struct Theme {
     pub status_accent: Style,
     pub selection: Style,
     pub found: Style,
+    pub picker_selected: Style,
+    pub picker_match: Style,
 }
 
 impl Default for Theme {
@@ -128,6 +130,15 @@ impl Default for Theme {
                 reverse: true,
                 ..Style::PLAIN
             }),
+            picker_selected: Style {
+                bold: true,
+                ..Style::PLAIN
+            },
+            picker_match: Style {
+                bold: true,
+                underline: true,
+                ..Style::PLAIN
+            },
         }
     }
 }
